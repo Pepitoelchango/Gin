@@ -23,7 +23,7 @@ The screenshot shows the included demo using `e2e/fixtures/exif6-1200x800.jpg`: 
 ## What it does
 
 1. Reads JPEG, PNG and WebP metadata.
-2. Automatically applies EXIF orientation.
+2. Automatically applies EXIF orientation and can rotate explicitly by 90, 180 or 270 degrees.
 3. Reduces with `fit: 'inside'`, optionally avoiding enlargement.
 4. Exports as JPEG, PNG or WebP.
 5. Returns bytes or `Blob`, with real dimensions.
@@ -128,6 +128,16 @@ await preheat({ holdMs: 30_000 });
 
 Calling it during idle page time can move engine startup cost away from the first image. Retaining a warm worker has a memory cost, so Gin does not do this automatically at import time.
 
+## Rotation
+
+`rotate()` without an angle applies automatic EXIF orientation. `rotate(90)`, `rotate(180)` and `rotate(270)` rotate clockwise by that angle; other angles are outside this version. One explicit rotation is allowed per pipeline, and it can be combined with the initial automatic EXIF orientation:
+
+```ts
+await gin(file).rotate().rotate(90).jpeg({ quality: 82 }).toBlob();
+```
+
+Chain order matters between explicit rotation and resize. For a 1200 × 800 input, `.rotate(90).resize({ width: 320 })` produces 320 × 480, while `.resize({ width: 320 }).rotate(90)` produces 213 × 320. These cases are verified byte-for-byte against sharp in Chromium, Firefox and WebKit.
+
 ## Cancellation and progress
 
 Pass an `AbortSignal` and an optional progress callback in the constructor options. Cancellation is checked before input reading, before queue dispatch and while a job is pending or active. Aborting active work terminates its worker; the bounded pool recreates a worker lazily for later operations. Discrete single-image stages are `queued`, `decoding`, `processing` and `encoding`:
@@ -206,6 +216,7 @@ The main thread compiles the WASM module once and shares the compiled module wit
 | resize kernels | Available | lanczos3 default plus lanczos2/mks2013/mks2021 options |
 | `validate()` | Available | full decode success and damaged-input rejection verified |
 | automatic EXIF `rotate()` | Available | EXIF 6 case verified |
+| `rotate(90/180/270)` | Available | angles, chain order and EXIF combination verified byte-for-byte against sharp |
 | `resize({ width, height })` | Available | dimensions verified |
 | `fit: 'inside'` | Available | only `fit` in this version |
 | `withoutEnlargement` | Available | no-enlarge and enlarge-allowed verified |
@@ -222,7 +233,7 @@ The main thread compiles the WASM module once and shares the compiled module wit
 | `preheat()` | Available | engine initialization before first operation verified |
 | Licenses in `dist` | Available | link verified under a subpath |
 | `fit` other than `inside` | Not available | outside current scope |
-| Rotation by angle | Not available | outside current scope |
+| Rotation by arbitrary angle | Not available | outside current scope |
 | HEIC / AVIF | Not available | outside current scope |
 | JPEG XL | Not available | outside current scope |
 | SVG | Not available | outside current scope |
@@ -307,7 +318,7 @@ In the verified reference case, Gin and sharp produced the same dimensions (**60
 
 - Only JPEG, PNG and WebP are supported.
 - Only `fit: 'inside'` is implemented; there is no `cover` crop or other geometry.
-- `rotate()` means automatic EXIF orientation, not rotation by degrees.
+- Explicit rotation is limited to 90, 180 and 270 degrees clockwise; arbitrary angles are not implemented.
 - The trimmed engine omits HEIF, AVIF, JPEG XL, SVG, TIFF, GIF and other out-of-scope codecs/helpers.
 - The WASM binary dominates initial weight.
 - EXIF orientations 5–8, progressive JPEG and interlaced PNG can require full-image memory because they break sequential streaming.

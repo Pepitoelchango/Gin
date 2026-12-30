@@ -113,7 +113,7 @@ const advanced = await gin(input)
 - Named `preheat({ holdMs, timeoutMs })`: explicitly compiles/loads the engine in one worker before the first image operation. It is opt-in rather than import-time work; the idle preheated worker is held for `holdMs` (30,000 ms by default) and then recycled normally. Applications choose when the memory cost is appropriate, commonly during idle page time.
 - `metadata()`: returns format, width, height, page count and whether the image is animated.
 - `validate()`: optional full-decode validation. It forces decoding through image statistics, includes all frames of multi-frame input, applies the pixel limit to total frame pixels, discards the results and returns the same metadata on success. It is not the default because it sacrifices lazy-load and memory advantages.
-- `rotate()` with no arguments: applies EXIF orientation (`autorot` from libvips).
+- `rotate()` with no arguments: applies EXIF orientation (`autorot` from libvips). `rotate(90)`, `rotate(180)` or `rotate(270)` adds one explicit clockwise right-angle rotation; other angles are rejected and a second explicit rotation is rejected. Automatic EXIF orientation is treated as the initial operation. The explicit angle can follow it, and its order relative to `resize()` is the order in which those methods were chained.
 - `resize()`: accepts `width`, `height`, `fit: 'inside'`, `withoutEnlargement` and optional `kernel` (`lanczos3` default, `lanczos2`, `mks2013`, `mks2021`). Kernel choice applies only when a final resize operation runs after any loader shortcut; it does not change target dimensions.
 - `jpeg({ quality, optimizeCoding })`, `png({ compression, filter })` and `webp({ quality, effort })`. Encoder defaults remain unchanged when the new optional fields are omitted.
 - `toBuffer()` and `toBlob()`: execute the chain and return bytes plus resulting width and height.
@@ -142,7 +142,7 @@ The kernel is not an encoder setting. It only changes the pixels supplied to the
 - WebP: `webploadBuffer` with the fractional decoder `scale`.
 - PNG: no equivalent shortcut in this implementation.
 
-After the shortcut, Gin recomputes the scale from the actual decoded dimensions. If those dimensions already match the requested output dimensions exactly, the residual scale is 1 and no final resize runs, so the kernel is bypassed. If any fractional or rounding residual remains, the final resize runs and the selected kernel applies. Enlargements do not use these reduction shortcuts.
+After the shortcut, Gin recomputes the scale from the actual decoded dimensions. If those dimensions already match the requested output dimensions exactly, the residual scale is 1 and no final resize runs, so the kernel is bypassed. If any fractional or rounding residual remains, the final resize runs and the selected kernel applies. Enlargements do not use these reduction shortcuts. The shortcut is also disabled when an explicit rotation was chained before `resize()`, because performing decode-time reduction first would violate that operation order.
 
 ## Errors
 
@@ -167,13 +167,16 @@ Validation and normal processing propagate pipeline errors with the same stable 
 4. Load with `vips.Image.newFromBuffer` using `fail_on: 2`.
 5. Read width, height and page count before materializing the image. Multi-frame input is processed through its first frame by default in this version.
 6. Reject if `width * height` exceeds `limitInputPixels`, unless explicitly unlimited.
-7. For strong reductions, reload JPEG with integer `shrink` or WebP with fractional `scale` when those loaders can usefully reduce decode work. PNG has no equivalent fast path in this implementation.
+7. For strong reductions, reload JPEG with integer `shrink` or WebP with fractional `scale` when those loaders can usefully reduce decode work. PNG has no equivalent fast path in this implementation. This shortcut is not used when an explicit rotation was chained before `resize()`.
 8. Apply ICC conversion to sRGB for JPEG only when needed. sRGB inputs without a profile, or with a functionally equivalent sRGB profile, skip the transform.
-9. Apply `autorot()` when `rotate()` is invoked.
-10. Calculate one scale for `fit: 'inside'`; with `withoutEnlargement` the scale never exceeds `1`. If decode-time reduction already produced exactly the requested dimensions, the scale is 1 and the kernel-specific final pass is skipped.
-11. Export with `writeToBuffer('.jpg' | '.png' | '.webp', options)`; JPEG/WebP use `Q` because that is how the wasm-vips API exposes quality. Optional encoder controls map to `optimize_coding`, `compression`, `filter` and `effort` only when explicitly supplied, except that JPEG keeps the existing `optimize_coding: true` default.
-12. Strip privacy metadata from all output formats. JPEG uses `keep: 0`; PNG/WebP use `keep: 8` so EXIF/XMP/IPTC/other metadata are removed while the ICC profile required for correct color is preserved.
-13. Explicitly release intermediate images with `delete()` in reverse order.
+9. Calculate one scale for `fit: 'inside'`; with `withoutEnlargement` the scale never exceeds `1`. When automatic orientation or a pre-resize right-angle rotation swaps axes, the scale uses the visually oriented dimensions. If decode-time reduction already produced exactly the requested dimensions, the scale is 1 and the kernel-specific final pass is skipped.
+10. If an explicit rotation was chained before `resize()`, apply pending automatic EXIF orientation first and then the explicit `rot90`/`rot180`/`rot270` operation. This preserves chain order before resizing.
+11. Run the residual resize when the scale is not 1.
+12. If automatic EXIF orientation was requested and has not already been applied by the pre-resize path, apply `autorot()` after resizing. This preserves the historically verified Sharp-equivalent output for the common automatic-orientation pipeline.
+13. If an explicit rotation was chained after `resize()`, apply its `rot90`/`rot180`/`rot270` operation after automatic orientation.
+14. Export with `writeToBuffer('.jpg' | '.png' | '.webp', options)`; JPEG/WebP use `Q` because that is how the wasm-vips API exposes quality. Optional encoder controls map to `optimize_coding`, `compression`, `filter` and `effort` only when explicitly supplied, except that JPEG keeps the existing `optimize_coding: true` default.
+15. Strip privacy metadata from all output formats. JPEG uses `keep: 0`; PNG/WebP use `keep: 8` so EXIF/XMP/IPTC/other metadata are removed while the ICC profile required for correct color is preserved.
+16. Explicitly release intermediate images with `delete()` in reverse order.
 
 The implementation uses uniform scale on both axes (`resize(scale, { vscale: scale })`). Historical comparison evidence is in `COMPARISON.md`; strong-reduction outputs intentionally changed when shrink-on-load was introduced.
 
