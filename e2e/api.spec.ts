@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { expect, type Page, test } from '@playwright/test';
 import sharp from 'sharp';
+import type { CoverPosition } from '../src/gin';
 
 const DEV_URL = 'http://127.0.0.1:5173/';
 
@@ -248,6 +249,163 @@ test('resize kernels are explicit and the default remains lanczos3', async ({ pa
   expect(results.defaultMatchesLanczos3).toBe(true);
   expect(results.dimensions).toEqual([200, 131]);
   expect(new Set(Object.values(results.bytes)).size).toBe(4);
+});
+
+test('cover resize positions match sharp byte for byte', async ({ page }) => {
+  await openDevPage(page);
+  const jpegBytes = await fixtureBytes('sample-1200x800.jpg');
+  const coverCases: Array<{
+    label: string;
+    width: number;
+    height: number;
+    position?: CoverPosition;
+    withoutEnlargement?: boolean;
+  }> = [
+    { label: 'default-centre', width: 200, height: 200 },
+    { label: 'centre', width: 200, height: 200, position: 'centre' },
+    { label: 'center-alias', width: 200, height: 200, position: 'center' },
+    { label: 'top', width: 200, height: 200, position: 'top' },
+    { label: 'right', width: 200, height: 200, position: 'right' },
+    { label: 'bottom', width: 200, height: 200, position: 'bottom' },
+    { label: 'left', width: 200, height: 200, position: 'left' },
+    { label: 'right-top', width: 200, height: 200, position: 'right top' },
+    { label: 'vertical-top', width: 300, height: 100, position: 'top' },
+    { label: 'vertical-bottom', width: 300, height: 100, position: 'bottom' },
+    { label: 'vertical-left-top', width: 300, height: 100, position: 'left top' },
+    { label: 'without-enlargement-crop', width: 1400, height: 600, withoutEnlargement: true }
+  ];
+
+  const expected = await Promise.all(
+    coverCases.map(async (coverCase) => {
+      const resize: {
+        width: number;
+        height: number;
+        fit: 'cover';
+        position?: CoverPosition;
+        withoutEnlargement?: boolean;
+      } = { width: coverCase.width, height: coverCase.height, fit: 'cover' };
+      if (coverCase.position !== undefined) {
+        resize.position = coverCase.position;
+      }
+      if (coverCase.withoutEnlargement !== undefined) {
+        resize.withoutEnlargement = coverCase.withoutEnlargement;
+      }
+      const output = await sharp(Buffer.from(jpegBytes))
+        .resize(resize)
+        .jpeg({ quality: 82, progressive: false })
+        .toBuffer({ resolveWithObject: true });
+      return { label: coverCase.label, base64: output.data.toString('base64'), width: output.info.width, height: output.info.height };
+    })
+  );
+
+  const results = await page.evaluate(
+    async ({ jpeg, cases }) => {
+      const { default: gin } = await import('/src' + '/gin.ts');
+      const encode = (bytes: Uint8Array): string => {
+        let binary = '';
+        for (let index = 0; index < bytes.length; index += 8192) {
+          binary += String.fromCharCode(...bytes.subarray(index, index + 8192));
+        }
+        return btoa(binary);
+      };
+      const input = new Uint8Array(jpeg);
+      const outputs = [];
+      for (const coverCase of cases) {
+        const resize: {
+          width: number;
+          height: number;
+          fit: 'cover';
+          position?: CoverPosition;
+          withoutEnlargement?: boolean;
+        } = { width: coverCase.width, height: coverCase.height, fit: 'cover' };
+        if (coverCase.position !== undefined) {
+          resize.position = coverCase.position;
+        }
+        if (coverCase.withoutEnlargement !== undefined) {
+          resize.withoutEnlargement = coverCase.withoutEnlargement;
+        }
+        const output = await gin(input).resize(resize).jpeg({ quality: 82 }).toBuffer();
+        outputs.push({ label: coverCase.label, base64: encode(output.data), width: output.width, height: output.height });
+      }
+      return outputs;
+    },
+    { jpeg: jpegBytes, cases: coverCases }
+  );
+
+  expect(results).toEqual(expected);
+});
+
+test('cover crop matches sharp after rotation order and in png and webp encodings', async ({ page }) => {
+  await openDevPage(page);
+  const jpegBytes = await fixtureBytes('sample-1200x800.jpg');
+  const webpBytes = await fixtureBytes('sample-640x420.webp');
+
+  const expected = {
+    rotateThenResize: await sharp(Buffer.from(jpegBytes))
+      .rotate(90)
+      .resize({ width: 400, height: 300, fit: 'cover' })
+      .jpeg({ quality: 82, progressive: false })
+      .toBuffer(),
+    resizeThenRotate: await sharp(Buffer.from(jpegBytes))
+      .resize({ width: 400, height: 300, fit: 'cover' })
+      .rotate(90)
+      .jpeg({ quality: 82, progressive: false })
+      .toBuffer(),
+    pngOutput: await sharp(Buffer.from(jpegBytes))
+      .resize({ width: 200, height: 200, fit: 'cover', position: 'right bottom' })
+      .png({ compressionLevel: 6, adaptiveFiltering: false })
+      .toBuffer(),
+    webpOutput: await sharp(Buffer.from(webpBytes))
+      .resize({ width: 200, height: 200, fit: 'cover', position: 'left bottom' })
+      .webp({ quality: 80 })
+      .toBuffer()
+  };
+
+  const results = await page.evaluate(
+    async ({ jpeg, webp }) => {
+      const { default: gin } = await import('/src' + '/gin.ts');
+      const encode = (bytes: Uint8Array): string => {
+        let binary = '';
+        for (let index = 0; index < bytes.length; index += 8192) {
+          binary += String.fromCharCode(...bytes.subarray(index, index + 8192));
+        }
+        return btoa(binary);
+      };
+      const pack = async (promise: Promise<{ data: Uint8Array; width: number; height: number }>) => {
+        const output = await promise;
+        return { base64: encode(output.data), width: output.width, height: output.height };
+      };
+      const jpegInput = new Uint8Array(jpeg);
+      const webpInput = new Uint8Array(webp);
+      return {
+        rotateThenResize: await pack(
+          gin(jpegInput).rotate(90).resize({ width: 400, height: 300, fit: 'cover' }).jpeg({ quality: 82 }).toBuffer()
+        ),
+        resizeThenRotate: await pack(
+          gin(jpegInput).resize({ width: 400, height: 300, fit: 'cover' }).rotate(90).jpeg({ quality: 82 }).toBuffer()
+        ),
+        pngOutput: await pack(
+          gin(jpegInput)
+            .resize({ width: 200, height: 200, fit: 'cover', position: 'right bottom' })
+            .png({ compression: 6, filter: 'none' })
+            .toBuffer()
+        ),
+        webpOutput: await pack(
+          gin(webpInput).resize({ width: 200, height: 200, fit: 'cover', position: 'left bottom' }).webp({ quality: 80 }).toBuffer()
+        )
+      };
+    },
+    { jpeg: jpegBytes, webp: webpBytes }
+  );
+
+  expect([results.rotateThenResize.width, results.rotateThenResize.height]).toEqual([400, 300]);
+  expect(results.rotateThenResize.base64).toBe(expected.rotateThenResize.toString('base64'));
+  expect([results.resizeThenRotate.width, results.resizeThenRotate.height]).toEqual([300, 300]);
+  expect(results.resizeThenRotate.base64).toBe(expected.resizeThenRotate.toString('base64'));
+  expect([results.pngOutput.width, results.pngOutput.height]).toEqual([200, 200]);
+  expect(results.pngOutput.base64).toBe(expected.pngOutput.toString('base64'));
+  expect([results.webpOutput.width, results.webpOutput.height]).toEqual([200, 200]);
+  expect(results.webpOutput.base64).toBe(expected.webpOutput.toString('base64'));
 });
 
 test('encoder options reach the underlying encoders without changing defaults', async ({ page }) => {

@@ -24,7 +24,7 @@ The screenshot shows the included demo using `e2e/fixtures/exif6-1200x800.jpg`: 
 
 1. Reads JPEG, PNG and WebP metadata.
 2. Automatically applies EXIF orientation and can rotate explicitly by 90, 180 or 270 degrees.
-3. Reduces with `fit: 'inside'`, optionally avoiding enlargement.
+3. Resizes with `fit: 'inside'` or crops with `fit: 'cover'`, optionally avoiding enlargement.
 4. Exports as JPEG, PNG or WebP.
 5. Returns bytes or `Blob`, with real dimensions.
 6. Detects input types by magic bytes rather than declared MIME type.
@@ -138,6 +138,23 @@ await gin(file).rotate().rotate(90).jpeg({ quality: 82 }).toBlob();
 
 Chain order matters between explicit rotation and resize. For a 1200 × 800 input, `.rotate(90).resize({ width: 320 })` produces 320 × 480, while `.resize({ width: 320 }).rotate(90)` produces 213 × 320. These cases are verified byte-for-byte against sharp in Chromium, Firefox and WebKit.
 
+## Resize fit and cover crop
+
+`resize()` keeps `fit: 'inside'` as its default, so existing pipelines are unchanged. `fit: 'cover'` preserves aspect ratio with the larger scale needed to cover the requested width and height, then crops the excess pixels:
+
+```ts
+await gin(file)
+  .resize({ width: 400, height: 300, fit: 'cover', position: 'right top' })
+  .jpeg({ quality: 82 })
+  .toBlob();
+```
+
+`position` defaults to `centre`; `center` is an exact alias. The CSS-like positions are `top`, `right top`, `right`, `right bottom`, `bottom`, `left bottom`, `left` and `left top`. The equivalent gravity names are `north`, `northeast`, `east`, `southeast`, `south`, `southwest`, `west` and `northwest`. Dynamic `entropy` and `attention` crops are not available in this version.
+
+With only one target dimension, cover scales from that dimension and the other dimension remains proportional. With `withoutEnlargement`, the scale never exceeds 1; if the resulting image is smaller than the requested cover rectangle, the crop is clamped to the available pixels, so output dimensions can be smaller than requested.
+
+Cover cropping follows the same operation order observed in sharp. If explicit rotation was chained before `resize()`, rotation happens before scaling and cropping. If it was chained after `resize()`, scaling happens first, then rotation, and the cover crop still uses the original target afterward. For a 1200 × 800 input and a 400 × 300 cover target, `.rotate(90).resize(...)` produces 400 × 300, while `.resize(...).rotate(90)` produces 300 × 300. These cases are covered by byte-for-byte comparisons against sharp.
+
 ## Cancellation and progress
 
 Pass an `AbortSignal` and an optional progress callback in the constructor options. Cancellation is checked before input reading, before queue dispatch and while a job is pending or active. Aborting active work terminates its worker; the bounded pool recreates a worker lazily for later operations. Discrete single-image stages are `queued`, `decoding`, `processing` and `encoding`:
@@ -218,7 +235,8 @@ The main thread compiles the WASM module once and shares the compiled module wit
 | automatic EXIF `rotate()` | Available | EXIF 6 case verified |
 | `rotate(90/180/270)` | Available | angles, chain order and EXIF combination verified byte-for-byte against sharp |
 | `resize({ width, height })` | Available | dimensions verified |
-| `fit: 'inside'` | Available | only `fit` in this version |
+| `fit: 'inside'` | Available | unchanged default fit |
+| `fit: 'cover'` | Available | positions, aliases, rotation order and formats compared byte-for-byte against sharp |
 | `withoutEnlargement` | Available | no-enlarge and enlarge-allowed verified |
 | `jpeg({ quality, optimizeCoding })` | Available | quality 82 and coding option verified |
 | `png({ compression, filter })` | Available | export, alpha, compression and filters verified |
@@ -232,7 +250,8 @@ The main thread compiles the WASM module once and shares the compiled module wit
 | Timeout | Available | `GIN_TIMEOUT` and worker recreation verified |
 | `preheat()` | Available | engine initialization before first operation verified |
 | Licenses in `dist` | Available | link verified under a subpath |
-| `fit` other than `inside` | Not available | outside current scope |
+| `fit` other than `inside`/`cover` | Not available | outside current scope |
+| `entropy`/`attention` crop | Not available | outside current scope |
 | Rotation by arbitrary angle | Not available | outside current scope |
 | HEIC / AVIF | Not available | outside current scope |
 | JPEG XL | Not available | outside current scope |
@@ -317,7 +336,7 @@ In the verified reference case, Gin and sharp produced the same dimensions (**60
 ## Known limits
 
 - Only JPEG, PNG and WebP are supported.
-- Only `fit: 'inside'` is implemented; there is no `cover` crop or other geometry.
+- Only `fit: 'inside'` and `fit: 'cover'` are implemented; `contain`, `fill`, `outside`, `entropy` and `attention` are not available.
 - Explicit rotation is limited to 90, 180 and 270 degrees clockwise; arbitrary angles are not implemented.
 - The trimmed engine omits HEIF, AVIF, JPEG XL, SVG, TIFF, GIF and other out-of-scope codecs/helpers.
 - The WASM binary dominates initial weight.

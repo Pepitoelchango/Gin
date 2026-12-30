@@ -15,6 +15,7 @@ interface VipsImage {
   readonly height: number;
   readonly interpretation: string;
   autorot(): VipsImage;
+  extractArea(left: number, top: number, width: number, height: number): VipsImage;
   rot90(): VipsImage;
   rot180(): VipsImage;
   rot270(): VipsImage;
@@ -484,11 +485,44 @@ function resizeScale(
   if (resize.height !== undefined) {
     scales.push(resize.height / resizeHeight);
   }
-  let scale = Math.min(...scales);
+  let scale = resize.fit === 'cover' ? Math.max(...scales) : Math.min(...scales);
   if (resize.withoutEnlargement) {
     scale = Math.min(scale, 1);
   }
   return scale;
+}
+
+function calculateCropOffsets(
+  inputWidth: number,
+  inputHeight: number,
+  outputWidth: number,
+  outputHeight: number,
+  position: number
+): [number, number] {
+  const horizontalCenter = Math.floor((inputWidth - outputWidth + 1) / 2);
+  const verticalCenter = Math.floor((inputHeight - outputHeight + 1) / 2);
+  const horizontalRight = inputWidth - outputWidth;
+  const verticalBottom = inputHeight - outputHeight;
+  switch (position) {
+    case 1:
+      return [horizontalCenter, 0];
+    case 2:
+      return [horizontalRight, verticalCenter];
+    case 3:
+      return [horizontalCenter, verticalBottom];
+    case 4:
+      return [0, verticalCenter];
+    case 5:
+      return [horizontalRight, 0];
+    case 6:
+      return [horizontalRight, verticalBottom];
+    case 7:
+      return [0, verticalBottom];
+    case 8:
+      return [0, 0];
+    default:
+      return [horizontalCenter, verticalCenter];
+  }
 }
 
 function preloadForResize(request: WorkerRequest, engine: VipsEngine, image: VipsImage, orientation: number): VipsImage | null {
@@ -503,7 +537,10 @@ function preloadForResize(request: WorkerRequest, engine: VipsEngine, image: Vip
   const format = detectFormat(request.bytes);
   if (format === 'jpeg') {
     const reduction = 1 / scale;
-    const shrink = reduction >= 8 ? 8 : reduction >= 4 ? 4 : reduction >= 2 ? 2 : 1;
+    let shrink = reduction >= 8 ? 8 : reduction >= 4 ? 4 : reduction >= 2 ? 2 : 1;
+    if (shrink > 1 && Math.floor(reduction) === shrink) {
+      shrink /= 2;
+    }
     if (shrink > 1) {
       return engine.Image.jpegloadBuffer(request.bytes, { shrink, fail_on: 2 });
     }
@@ -583,6 +620,16 @@ function processImage(request: WorkerRequest, engine: VipsEngine): WorkerRespons
     if (pipeline.rotate !== undefined && rotateBeforeResize === undefined) {
       image = pipeline.rotate === 90 ? image.rot90() : pipeline.rotate === 180 ? image.rot180() : image.rot270();
       images.push(image);
+    }
+
+    if (pipeline.resize?.fit === 'cover') {
+      const outputWidth = Math.min(image.width, pipeline.resize.width ?? image.width);
+      const outputHeight = Math.min(image.height, pipeline.resize.height ?? image.height);
+      if (image.width !== outputWidth || image.height !== outputHeight) {
+        const [left, top] = calculateCropOffsets(image.width, image.height, outputWidth, outputHeight, pipeline.resize.position);
+        image = image.extractArea(left, top, outputWidth, outputHeight);
+        images.push(image);
+      }
     }
 
     const options: Record<string, number | boolean> = {};

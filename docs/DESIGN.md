@@ -114,7 +114,7 @@ const advanced = await gin(input)
 - `metadata()`: returns format, width, height, page count and whether the image is animated.
 - `validate()`: optional full-decode validation. It forces decoding through image statistics, includes all frames of multi-frame input, applies the pixel limit to total frame pixels, discards the results and returns the same metadata on success. It is not the default because it sacrifices lazy-load and memory advantages.
 - `rotate()` with no arguments: applies EXIF orientation (`autorot` from libvips). `rotate(90)`, `rotate(180)` or `rotate(270)` adds one explicit clockwise right-angle rotation; other angles are rejected and a second explicit rotation is rejected. Automatic EXIF orientation is treated as the initial operation. The explicit angle can follow it, and its order relative to `resize()` is the order in which those methods were chained.
-- `resize()`: accepts `width`, `height`, `fit: 'inside'`, `withoutEnlargement` and optional `kernel` (`lanczos3` default, `lanczos2`, `mks2013`, `mks2021`). Kernel choice applies only when a final resize operation runs after any loader shortcut; it does not change target dimensions.
+- `resize()`: accepts `width`, `height`, `fit: 'inside' | 'cover'`, optional cover `position`, `withoutEnlargement` and optional `kernel` (`lanczos3` default, `lanczos2`, `mks2013`, `mks2021`). `fit` remains `inside` by default. Kernel choice applies only when a final resize operation runs after any loader shortcut; it does not change target dimensions.
 - `jpeg({ quality, optimizeCoding })`, `png({ compression, filter })` and `webp({ quality, effort })`. Encoder defaults remain unchanged when the new optional fields are omitted.
 - `toBuffer()` and `toBlob()`: execute the chain and return bytes plus resulting width and height.
 - `signal` cancels queued or active work. Aborting active work terminates its worker and the pool recreates capacity lazily.
@@ -122,6 +122,14 @@ const advanced = await gin(input)
 - Implemented defaults: `limitInputPixels: 40_000_000`, `timeoutMs: 10_000`, JPEG format, `fit: 'inside'` and `withoutEnlargement: false`.
 - `limitInputPixels: false` explicitly disables the input pixel limit. `maxPixels` remains as a compatibility alias.
 - `quality` is an integer from 1 to 100 for JPEG and WebP; PNG does not receive quality in this version. If quality is omitted, the libvips exporter default is used. JPEG `optimizeCoding` defaults to `true`; PNG `compression` accepts 0-9 and `filter` maps to the libpng filter bitmask; WebP `effort` accepts 0-6.
+
+## Cover fit and crop position
+
+`fit: 'cover'` preserves aspect ratio with the larger scale needed to cover both requested dimensions (`max` of the horizontal and vertical scales); with one dimension it uses that single scale. `withoutEnlargement` still caps the scale at 1. After resizing and any rotation that sharp's native pipeline would perform first, Gin clamps the requested crop rectangle to the available pixels and extracts it with the wasm-vips/libvips `extractArea` operation. A missing width or height resolves to the available dimension, so a one-dimensional cover resize normally has no crop.
+
+The public `position` string is normalized in the main-thread API before posting to the worker. The numeric values deliberately match sharp/libvips: centre/center 0, top/north 1, right/east 2, bottom/south 3, left/west 4, right top/northeast 5, right bottom/southeast 6, left bottom/southwest 7 and left top/northwest 8. Invalid strings, including the dynamic `entropy` and `attention` strategies, are rejected; those strategy-based crops remain unavailable in this version.
+
+Crop offsets reproduce sharp's `CalculateCrop`: center uses `floor((input - output + 1) / 2)` on the relevant axis, edge positions use `0` or `input - output`, and corners combine the two edge offsets. The crop is intentionally after the post-resize autorotation/explicit-rotation block because that is sharp's native order. Consequently `.rotate(90).resize({ width: 400, height: 300, fit: 'cover' })` and `.resize({ width: 400, height: 300, fit: 'cover' }).rotate(90)` are different pipelines; browser tests compare both byte-for-byte against sharp.
 
 ## Resize kernels and decode-time reduction
 
@@ -138,11 +146,11 @@ The kernel is not an encoder setting. It only changes the pixels supplied to the
 
 `kernel` applies only to the final `resize(scale, { vscale: scale, kernel })` operation. For strong reductions Gin first attempts a loader shortcut:
 
-- JPEG: `jpegloadBuffer` with integer `shrink` 2, 4 or 8 when the requested reduction reaches that factor.
+- JPEG: `jpegloadBuffer` with integer `shrink` 2, 4 or 8 when the requested uniform reduction reaches that factor. Following sharp, an exact integer reduction is lowered to the next smaller shrink factor to avoid known libjpeg rounding errors.
 - WebP: `webploadBuffer` with the fractional decoder `scale`.
 - PNG: no equivalent shortcut in this implementation.
 
-After the shortcut, Gin recomputes the scale from the actual decoded dimensions. If those dimensions already match the requested output dimensions exactly, the residual scale is 1 and no final resize runs, so the kernel is bypassed. If any fractional or rounding residual remains, the final resize runs and the selected kernel applies. Enlargements do not use these reduction shortcuts. The shortcut is also disabled when an explicit rotation was chained before `resize()`, because performing decode-time reduction first would violate that operation order.
+After the shortcut, Gin recomputes the scale from the actual decoded dimensions. If those dimensions already match the requested output dimensions exactly, the residual scale is 1 and no final resize runs, so the kernel is bypassed. If any fractional or rounding residual remains, the final resize runs and the selected kernel applies. Enlargements do not use these reduction shortcuts. Inside and cover use the same uniform reduction for loader selection; cover crop coordinates are calculated only after the actual resized image dimensions are known, so no cover-specific shortcut is needed. The shortcut is disabled when an explicit rotation was chained before `resize()`, because performing decode-time reduction first would violate that operation order.
 
 ## Errors
 
@@ -167,16 +175,17 @@ Validation and normal processing propagate pipeline errors with the same stable 
 4. Load with `vips.Image.newFromBuffer` using `fail_on: 2`.
 5. Read width, height and page count before materializing the image. Multi-frame input is processed through its first frame by default in this version.
 6. Reject if `width * height` exceeds `limitInputPixels`, unless explicitly unlimited.
-7. For strong reductions, reload JPEG with integer `shrink` or WebP with fractional `scale` when those loaders can usefully reduce decode work. PNG has no equivalent fast path in this implementation. This shortcut is not used when an explicit rotation was chained before `resize()`.
+7. For strong reductions, reload JPEG with integer `shrink` or WebP with fractional `scale` when those loaders can usefully reduce decode work. JPEG exact integer reductions use the next smaller shrink factor, matching sharp's libjpeg rounding workaround. PNG has no equivalent fast path in this implementation. This shortcut is not used when an explicit rotation was chained before `resize()`.
 8. Apply ICC conversion to sRGB for JPEG only when needed. sRGB inputs without a profile, or with a functionally equivalent sRGB profile, skip the transform.
-9. Calculate one scale for `fit: 'inside'`; with `withoutEnlargement` the scale never exceeds `1`. When automatic orientation or a pre-resize right-angle rotation swaps axes, the scale uses the visually oriented dimensions. If decode-time reduction already produced exactly the requested dimensions, the scale is 1 and the kernel-specific final pass is skipped.
+9. Calculate one uniform scale: `min` of the axis scales for `fit: 'inside'` or `max` for `fit: 'cover'`; with `withoutEnlargement` the scale never exceeds `1`. When automatic orientation or a pre-resize right-angle rotation swaps axes, the scale uses the visually oriented dimensions. If decode-time reduction already produced exactly the requested dimensions, the scale is 1 and the kernel-specific final pass is skipped.
 10. If an explicit rotation was chained before `resize()`, apply pending automatic EXIF orientation first and then the explicit `rot90`/`rot180`/`rot270` operation. This preserves chain order before resizing.
 11. Run the residual resize when the scale is not 1.
 12. If automatic EXIF orientation was requested and has not already been applied by the pre-resize path, apply `autorot()` after resizing. This preserves the historically verified Sharp-equivalent output for the common automatic-orientation pipeline.
 13. If an explicit rotation was chained after `resize()`, apply its `rot90`/`rot180`/`rot270` operation after automatic orientation.
-14. Export with `writeToBuffer('.jpg' | '.png' | '.webp', options)`; JPEG/WebP use `Q` because that is how the wasm-vips API exposes quality. Optional encoder controls map to `optimize_coding`, `compression`, `filter` and `effort` only when explicitly supplied, except that JPEG keeps the existing `optimize_coding: true` default.
-15. Strip privacy metadata from all output formats. JPEG uses `keep: 0`; PNG/WebP use `keep: 8` so EXIF/XMP/IPTC/other metadata are removed while the ICC profile required for correct color is preserved.
-16. Explicitly release intermediate images with `delete()` in reverse order.
+14. For `fit: 'cover'`, clamp the requested rectangle to the current pixels and extract it with `extractArea` using the normalized position. This crop is deliberately after step 13 to reproduce sharp's native pipeline order.
+15. Export with `writeToBuffer('.jpg' | '.png' | '.webp', options)`; JPEG/WebP use `Q` because that is how the wasm-vips API exposes quality. Optional encoder controls map to `optimize_coding`, `compression`, `filter` and `effort` only when explicitly supplied, except that JPEG keeps the existing `optimize_coding: true` default.
+16. Strip privacy metadata from all output formats. JPEG uses `keep: 0`; PNG/WebP use `keep: 8` so EXIF/XMP/IPTC/other metadata are removed while the ICC profile required for correct color is preserved.
+17. Explicitly release intermediate images with `delete()` in reverse order.
 
 The implementation uses uniform scale on both axes (`resize(scale, { vscale: scale })`). Historical comparison evidence is in `COMPARISON.md`; strong-reduction outputs intentionally changed when shrink-on-load was introduced.
 

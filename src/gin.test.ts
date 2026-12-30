@@ -1,14 +1,47 @@
 import { describe, expect, it } from 'vitest';
 import gin, { processImage } from './gin';
+import { coverPositionValues, normalizeCoverPosition } from './resize';
 
 const input = new Uint8Array([0xff, 0xd8, 0xff]);
 
 describe('API validation', () => {
-  it('rejects resize without dimensions', () => {
+  it('rejects resize without dimensions or unsupported fit, kernel and position values', () => {
     expect(() => gin(input).resize({})).toThrow('resize requires width, height or both.');
+    expect(() => gin(input).resize({ width: 100, fit: 'fill' as never })).toThrow('fit must be one of: inside, cover.');
     expect(() => gin(input).resize({ width: 100, kernel: 'bad' as never })).toThrow(
       'kernel must be one of: lanczos3, lanczos2, mks2013, mks2021.'
     );
+    expect(() => gin(input).resize({ width: 100, fit: 'cover', position: 'entropy' as never })).toThrow('position must be one of:');
+    expect(() => gin(input).resize({ width: 100, fit: 'cover', position: 'attention' as never })).toThrow('position must be one of:');
+  });
+
+  it('normalizes cover positions and aliases to the sharp numeric enum', () => {
+    const expected = {
+      centre: 0,
+      center: 0,
+      top: 1,
+      north: 1,
+      right: 2,
+      east: 2,
+      bottom: 3,
+      south: 3,
+      left: 4,
+      west: 4,
+      'right top': 5,
+      northeast: 5,
+      'right bottom': 6,
+      southeast: 6,
+      'left bottom': 7,
+      southwest: 7,
+      'left top': 8,
+      northwest: 8
+    };
+    expect(coverPositionValues).toEqual(expected);
+    expect(normalizeCoverPosition(undefined)).toBe(0);
+    for (const [position, value] of Object.entries(expected)) {
+      expect(normalizeCoverPosition(position)).toBe(value);
+      expect(() => gin(input).resize({ width: 100, fit: 'cover', position: position as never })).not.toThrow();
+    }
   });
 
   it('rejects unsupported explicit rotation angles', () => {

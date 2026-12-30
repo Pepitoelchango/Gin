@@ -7,7 +7,8 @@ export type RotationAngle = 90 | 180 | 270;
 export interface ResizeRequest {
   width?: number;
   height?: number;
-  fit: 'inside';
+  fit: 'inside' | 'cover';
+  position: number;
   withoutEnlargement: boolean;
   kernel?: 'lanczos3' | 'lanczos2' | 'mks2013' | 'mks2021';
 }
