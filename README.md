@@ -362,6 +362,8 @@ Applications that distribute Gin to end users are responsible for exposing these
 
 ## Measured weight
 
+The reproducible startup, compression, cache, preheat and memory audit is documented in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md).
+
 Measurement of the current `dist` build after including licenses. “Raw” is physical size; “gzip” is the sum of compressing each file individually at level 9 with neutral timestamps, used only as a deterministic reference. `dist` now contains both the demo and the packaged library, so the WASM engine and notices exist once in `dist/assets`/`dist/vips` and once in `dist/lib/assets`/`dist/lib/vips`; a user downloads only the output their application uses.
 
 | Group | Raw | Reference gzip |
