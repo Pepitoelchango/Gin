@@ -13,11 +13,11 @@ import type {
   WorkerRequest,
   WorkerSuccess
 } from './messages.js';
-import { type CoverPosition, normalizeCoverPosition } from './resize.js';
+import { normalizeCoverPosition, normalizeResizeBackground, type ResizeBackground, type ResizeFit, type ResizePosition } from './resize.js';
 import workerEntryUrl from './worker.ts?worker&url';
 
 export type { MetadataResult, OutputFormat, RotationAngle } from './messages.js';
-export type { CoverPosition } from './resize.js';
+export type { CoverPosition, ResizeBackground, ResizeFit, ResizePosition } from './resize.js';
 
 export type GinInput = File | Blob | ArrayBuffer | Uint8Array;
 
@@ -44,14 +44,20 @@ export interface GinOptions {
 export interface ResizeOptions {
   width?: number;
   height?: number;
-  fit?: 'inside' | 'cover';
   /**
-   * Crop position used with `fit: 'cover'`. The default is `centre`; `center` is an exact alias.
+   * How to fit the requested dimensions: proportional `inside` (default) and `outside`, proportional
+   * crop-to-cover `cover`, proportional canvas embed `contain`, or independent-axis stretch `fill`.
+   */
+  fit?: ResizeFit;
+  /**
+   * Crop or embed position used with `fit: 'cover'` or `fit: 'contain'`. The default is `centre`; `center` is an exact alias.
    * CSS-like positions (`top`, `right top`, `right`, `right bottom`, `bottom`, `left bottom`,
    * `left`, `left top`) and gravity names (`north` through `northwest`) map to the same positions.
    * Dynamic `entropy` and `attention` crops are not available in this version.
    */
-  position?: CoverPosition;
+  position?: ResizePosition;
+  /** Canvas colour used with `fit: 'contain'`; CSS colour strings and `{ r, g, b, alpha }` objects are accepted. Alpha is 0-1 and the default is opaque black. */
+  background?: ResizeBackground;
   withoutEnlargement?: boolean;
   /**
    * Resampling kernel for the final resize pass. `lanczos3` is the default and a sharp traditional
@@ -737,8 +743,8 @@ class GinPipeline {
 
   resize(options: ResizeOptions): this {
     const fit = options.fit ?? 'inside';
-    if (fit !== 'inside' && fit !== 'cover') {
-      throw new GinError('GIN_INPUT_TYPE', 'fit must be one of: inside, cover.');
+    if (!['inside', 'cover', 'contain', 'fill', 'outside'].includes(fit)) {
+      throw new GinError('GIN_INPUT_TYPE', 'fit must be one of: inside, cover, contain, fill, outside.');
     }
     validPositiveInteger(options.width, 'width');
     validPositiveInteger(options.height, 'height');
@@ -752,6 +758,7 @@ class GinPipeline {
     const request: ResizeRequest = {
       fit,
       position: normalizeCoverPosition(options.position),
+      background: normalizeResizeBackground(options.background),
       withoutEnlargement: options.withoutEnlargement ?? false
     };
     if (options.width !== undefined) {

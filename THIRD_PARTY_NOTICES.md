@@ -36,6 +36,7 @@ Gin does not copy or adapt Sharp code. Sharp is used only as a development depen
 | Component | Version | Authors / attribution | License | Source | Use in Gin |
 |---|---:|---|---|---|---|
 | sharp | 0.35.6 | Lovell Fuller and contributors | Apache-2.0 | https://github.com/lovell/sharp | Development only: Gin-owned fixtures and Node comparison |
+| @img/colour | 1.1.0 | Heather Arthur, Josh Junon, Maxime Thirouin, Dyma Ywanov and LitoMore | MIT | https://github.com/lovell/colour | Resize background parsing; bundled into browser builds |
 | @biomejs/biome | 2.6.12 | Biome Developers and Contributors | MIT OR Apache-2.0; the MIT option is included here | https://github.com/biomejs/biome | Development only: lint and formatting |
 | ssim.js | 3.5.0 | Oscar Bartra and contributors | MIT | https://github.com/obartra/ssim | Development only: perceptual regression validation |
 | publint | 0.3.25 | Bjorn Lu and publint contributors | MIT | https://github.com/publint/publint | Development only: npm package artifact lint |
@@ -52,6 +53,7 @@ The complete texts read or copied from the indicated versions/sources are in `li
 | GNU LGPL v3 | `licenses/LGPL-3.0.txt` |
 | wasm-vips MIT | `licenses/wasm-vips-MIT.txt` |
 | sharp Apache-2.0 | `licenses/sharp-Apache-2.0.txt` |
+| @img/colour MIT | `licenses/img-colour-MIT.md` |
 | Biome MIT | `licenses/biome-MIT.txt` |
 | ssim.js MIT | `licenses/ssimjs-MIT.txt` |
 | publint MIT | `licenses/publint-MIT.txt` |

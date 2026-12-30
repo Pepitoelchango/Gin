@@ -17,7 +17,10 @@ import type {
   PreheatOptions,
   ProcessBatchOptions,
   ProcessImageOptions,
+  ResizeBackground,
+  ResizeFit,
   ResizeOptions,
+  ResizePosition,
   RotationAngle,
   WebpOptions
 } from './index.js';
@@ -38,7 +41,10 @@ describe('public package entrypoint', () => {
       GinOptions,
       PreheatOptions,
       GinProgress,
+      ResizeBackground,
+      ResizeFit,
       ResizeOptions,
+      ResizePosition,
       FormatOptions,
       JpegOptions,
       PngFilter,

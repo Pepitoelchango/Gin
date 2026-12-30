@@ -13,10 +13,11 @@ Gin is a TypeScript library for processing JPEG, PNG and WebP images inside the 
 | Vitest | 5.1.2 | Unit tests | https://vitest.dev/guide/ |
 | Playwright | 1.66.1 | Real browser tests | https://playwright.dev/docs/intro |
 | sharp | 0.35.6 | Comparison and local test-image generation; development only | https://sharp.pixelplumbing.com/ |
+| @img/colour | 1.1.0 | Resize background colour parsing; bundled into browser builds | https://github.com/lovell/colour |
 | publint | 0.3.25 | Package artifact lint; development only | https://github.com/publint/publint |
 | @arethetypeswrong/cli | 0.18.6 | Package type-resolution lint; development only | https://github.com/arethetypeswrong/arethetypeswrong.github.io |
 
-The original versions were checked against npm and official documentation on 2026-12-26; the two package lint tools were checked on 2026-12-30. `package.json` records exact versions for the components above.
+The original versions were checked against npm and official documentation on 2026-12-26; the two package lint tools and `@img/colour` were checked on 2026-12-30. `package.json` records exact versions for the components above.
 
 ## Architecture
 
@@ -73,6 +74,8 @@ dist/lib/vips/THIRD-PARTY-NOTICES.wasm-vips.md
 `src/index.ts` is the only public source entrypoint. It reexports the default `gin` builder, `preheat`, `processImage`, `processBatch`, `GinError` and public API types. It deliberately does not export worker protocols or internal normalization helpers. Internal source imports use explicit `.js` extensions because emitted declarations must also resolve under `moduleResolution: nodenext`; TypeScript does not rewrite extensionless imports in declaration output.
 
 `tsconfig.package.json` extends the strict project configuration with `declaration` and `emitDeclarationOnly`, uses `rootDir: 'src'` and writes declarations beside `gin.js` in `dist/lib`. The main `npm run build` order is deliberate: typecheck, demo build, package JavaScript build, then declarations. The package JavaScript build uses `emptyOutDir` for `dist/lib`, so declarations must be emitted after it rather than before it.
+
+`@img/colour` is a build-time dependency of the source package but not an external runtime dependency of the artifact: Vite bundles its colour parser into `gin.js`, so consumers do not need a matching `node_modules` installation or ESM/CJS interop for it. The package E2E test checks that the generated entrypoint has no external JavaScript imports besides its emitted assets.
 
 The package is ESM-only and browser-only. `package.json` points `main`, `module`, `types` and the root `exports` entry at the generated files, exposes `./package.json`, restricts packed files to `dist/lib`, `licenses` and `THIRD_PARTY_NOTICES.md` besides automatically included root files, marks `sideEffects: false` and keeps `private: true`. Keeping it private is intentional: publishing and the final public npm name/scope remain owner decisions. `npm run lint:package` runs `publint` plus `attw --pack . --profile esm-only` against the built artifact; both are development-only package lint dependencies.
 
@@ -143,7 +146,7 @@ const advanced = await gin(input)
 - `metadata()`: returns format, width, height, page count and whether the image is animated.
 - `validate()`: optional full-decode validation. It forces decoding through image statistics, includes all frames of multi-frame input, applies the pixel limit to total frame pixels, discards the results and returns the same metadata on success. It is not the default because it sacrifices lazy-load and memory advantages.
 - `rotate()` with no arguments: applies EXIF orientation (`autorot` from libvips). `rotate(90)`, `rotate(180)` or `rotate(270)` adds one explicit clockwise right-angle rotation; other angles are rejected and a second explicit rotation is rejected. Automatic EXIF orientation is treated as the initial operation. The explicit angle can follow it, and its order relative to `resize()` is the order in which those methods were chained.
-- `resize()`: accepts `width`, `height`, `fit: 'inside' | 'cover'`, optional cover `position`, `withoutEnlargement` and optional `kernel` (`lanczos3` default, `lanczos2`, `mks2013`, `mks2021`). `fit` remains `inside` by default. Kernel choice applies only when a final resize operation runs after any loader shortcut; it does not change target dimensions.
+- `resize()`: accepts `width`, `height`, `fit: 'inside' | 'cover' | 'contain' | 'fill' | 'outside'`, optional `position`, optional contain `background`, `withoutEnlargement` and optional `kernel` (`lanczos3` default, `lanczos2`, `mks2013`, `mks2021`). `fit` remains `inside` by default. Kernel choice applies only when a final resize operation runs after any loader shortcut; it does not change target dimensions.
 - `jpeg({ quality, optimizeCoding })`, `png({ compression, filter })` and `webp({ quality, effort })`. Encoder defaults remain unchanged when the new optional fields are omitted.
 - `toBuffer()` and `toBlob()`: execute the chain and return bytes plus resulting width and height.
 - `signal` cancels queued or active work. Aborting active work terminates its worker and the pool recreates capacity lazily.
@@ -152,13 +155,25 @@ const advanced = await gin(input)
 - `limitInputPixels: false` explicitly disables the input pixel limit. `maxPixels` remains as a compatibility alias.
 - `quality` is an integer from 1 to 100 for JPEG and WebP; PNG does not receive quality in this version. If quality is omitted, the libvips exporter default is used. JPEG `optimizeCoding` defaults to `true`; PNG `compression` accepts 0-9 and `filter` maps to the libpng filter bitmask; WebP `effort` accepts 0-6.
 
-## Cover fit and crop position
+## Geometric resize fits, position and background
 
-`fit: 'cover'` preserves aspect ratio with the larger scale needed to cover both requested dimensions (`max` of the horizontal and vertical scales); with one dimension it uses that single scale. `withoutEnlargement` still caps the scale at 1. After resizing and any rotation that sharp's native pipeline would perform first, Gin clamps the requested crop rectangle to the available pixels and extracts it with the wasm-vips/libvips `extractArea` operation. A missing width or height resolves to the available dimension, so a one-dimensional cover resize normally has no crop.
+Gin reproduces sharp's `ResolveShrink` shrink-factor model rather than deriving a single visual scale. The worker starts from the input width/height at the exact point where resize will run and the requested target width/height:
 
-The public `position` string is normalized in the main-thread API before posting to the worker. The numeric values deliberately match sharp/libvips: centre/center 0, top/north 1, right/east 2, bottom/south 3, left/west 4, right top/northeast 5, right bottom/southeast 6, left bottom/southwest 7 and left top/northwest 8. Invalid strings, including the dynamic `entropy` and `attention` strategies, are rejected; those strategy-based crops remain unavailable in this version.
+- With both dimensions, `hshrink = inputWidth / targetWidth` and `vshrink = inputHeight / targetHeight`.
+- `cover` and `outside` equalize both axes to the smaller shrink factor: less reduction, therefore the larger proportional image.
+- `contain` and `inside` equalize both axes to the larger shrink factor: more reduction, therefore the smaller proportional image.
+- `fill` keeps independent horizontal and vertical shrink factors.
+- With one dimension, every fit except `fill` copies that axis's shrink factor to the other axis. In `fill` the unspecified axis keeps shrink factor 1, so it is not scaled.
+- `withoutEnlargement` applies `max(1, shrink)` per axis, and a shrink is capped so resize cannot reduce an axis to zero pixels.
+- The libvips call is `resize(1 / hshrink, { vscale: 1 / vshrink, kernel })`; uniform fits therefore still use the same value on both axes, while `fill` can use independent values.
 
-Crop offsets reproduce sharp's `CalculateCrop`: center uses `floor((input - output + 1) / 2)` on the relevant axis, edge positions use `0` or `input - output`, and corners combine the two edge offsets. The crop is intentionally after the post-resize autorotation/explicit-rotation block because that is sharp's native order. Consequently `.rotate(90).resize({ width: 400, height: 300, fit: 'cover' })` and `.resize({ width: 400, height: 300, fit: 'cover' }).rotate(90)` are different pipelines; browser tests compare both byte-for-byte against sharp.
+The coordinate system matters. If explicit rotation was chained before `resize()`, pending automatic EXIF orientation is applied first and then the explicit rotation physically happens before resize; the image dimensions used by `ResolveShrink` already reflect both rotations and no target-axis swap remains. If there is no explicit pre-resize rotation, resize is calculated on the raw image and only a pending 90/270-degree automatic EXIF orientation swaps target width/height for the shrink calculation. An explicit rotation chained after `resize()` never participates in the shrink calculation. This reproduces sharp's native ordering and is tested byte-for-byte with `fill`, including EXIF orientation and both explicit rotation orders.
+
+After resize, automatic orientation and post-resize explicit rotation, missing width/height values resolve to the current dimensions. `cover` clamps its target crop rectangle to the available pixels and extracts it with `extractArea`; `inside`, `outside` and `fill` have no crop/embed pass. `contain` embeds with the wasm-vips/libvips `embed` operation using `max(inputWidth, targetWidth)` and `max(inputHeight, targetHeight)`. Embed offsets reproduce sharp's `CalculateEmbedPosition`: centre uses C++-style truncating division of `(output - input) / 2`, edges use `0` or `output - input`, and corners combine the two edge offsets.
+
+The public `position` string is normalized in the main-thread API before posting to the worker. The numeric values deliberately match sharp/libvips: centre/center 0, top/north 1, right/east 2, bottom/south 3, left/west 4, right top/northeast 5, right bottom/southeast 6, left bottom/southwest 7 and left top/northwest 8. Invalid strings, including the dynamic `entropy` and `attention` strategies, are rejected; those strategy-based crops remain unavailable in this version. The same numeric position is used for cover cropping and contain embedding.
+
+`background` is also normalized in the main thread with `@img/colour` 1.1.0, matching sharp's channel extraction and `Math.round(alpha * 255)` conversion. The worker receives `[red, green, blue, alpha255]`, so no colour parser runs inside the WASM worker and the public object/string formats are deterministic. When an alpha-bearing image is really resized, Gin calls `premultiply()`, casts back to the original band format before interpolation, and reverses that with `unpremultiply()` plus another cast after rotation/crop/embed. For contain, the background vector follows sharp's `ApplyAlpha` shape: RGB for multi-band images, the `0.2126R + 0.7152G + 0.0722B` luma for grayscale images, and an alpha channel when the input has alpha or the background is translucent. A translucent background causes an opaque input image to gain an opaque alpha band before embedding. If the image is currently premultiplied, the colour channels of the background are multiplied by normalized alpha while the background alpha itself remains unchanged. The verified byte-exact alpha path covers the normal 8-bit sRGB input scope; the 16-bit multiplier follows sharp structurally but is not separately documented as verified parity.
 
 ## Resize kernels and decode-time reduction
 
@@ -171,15 +186,15 @@ The four exposed kernels are the libvips kernels `lanczos3`, `lanczos2`, `mks201
 | `mks2013` | Magic Kernel Sharp 2013, sharp and efficient, with slight built-in sharpening. | The Magic Kernel documentation describes less Gibbs ringing than `mks2021`, while the sharpening step can emphasize edge contrast. | Extra edge contrast/high-frequency content can increase encoded size. |
 | `mks2021` | Magic Kernel Sharp 2021, spectrally flatter and without appreciable extra sharpening. | The Magic Kernel documentation describes more Gibbs ringing at sharp edges than `mks2013`; the Gin comparison corpus still showed less overshoot than `lanczos3`. | Neutral rendering can compress well, but there is no universal byte-size ordering. |
 
-The kernel is not an encoder setting. It only changes the pixels supplied to the encoder. Compressed bytes therefore change only indirectly: ringing, sharpening and retained high-frequency detail are harder to compress than smooth or softened output. In the current documented verification case (`alpha-640x420.png` reduced to 200 × 131 and encoded as PNG compression 6), sizes were 71,798 bytes (`lanczos3`), 71,302 (`lanczos2`), 71,352 (`mks2013`) and 71,298 (`mks2021`). Those figures are evidence for that synthetic case only. The four outputs were byte-for-byte identical across Chromium, Firefox and WebKit in the verification run, matching the engine determinism already recorded in `COMPARISON.md`.
+The kernel is not an encoder setting. It only changes the pixels supplied to the encoder. Compressed bytes therefore change only indirectly: ringing, sharpening and retained high-frequency detail are harder to compress than smooth or softened output. In the current documented verification case (`alpha-640x420.png` reduced to 200 × 131 and encoded as PNG compression 6), sizes were 33,005 bytes (`lanczos3`), 32,838 (`lanczos2`), 32,734 (`mks2013`) and 32,838 (`mks2021`). Equal compressed lengths do not imply equal output bytes: the `lanczos2` and `mks2021` files differ. Browser tests compare all four outputs byte-for-byte against sharp; those figures are evidence for that synthetic case only.
 
-`kernel` applies only to the final `resize(scale, { vscale: scale, kernel })` operation. For strong reductions Gin first attempts a loader shortcut:
+`kernel` applies only to the final `resize(1 / hshrink, { vscale: 1 / vshrink, kernel })` operation. For strong reductions Gin first attempts a loader shortcut using the common part `min(hshrink, vshrink)` of the two shrink factors:
 
-- JPEG: `jpegloadBuffer` with integer `shrink` 2, 4 or 8 when the requested uniform reduction reaches that factor. Following sharp, an exact integer reduction is lowered to the next smaller shrink factor to avoid known libjpeg rounding errors.
+- JPEG: `jpegloadBuffer` with integer `shrink` 2, 4 or 8 when the common reduction reaches that factor. Following sharp, an exact integer reduction is lowered to the next smaller shrink factor to avoid known libjpeg rounding errors.
 - WebP: `webploadBuffer` with the fractional decoder `scale`.
 - PNG: no equivalent shortcut in this implementation.
 
-After the shortcut, Gin recomputes the scale from the actual decoded dimensions. If those dimensions already match the requested output dimensions exactly, the residual scale is 1 and no final resize runs, so the kernel is bypassed. If any fractional or rounding residual remains, the final resize runs and the selected kernel applies. Enlargements do not use these reduction shortcuts. Inside and cover use the same uniform reduction for loader selection; cover crop coordinates are calculated only after the actual resized image dimensions are known, so no cover-specific shortcut is needed. The shortcut is disabled when an explicit rotation was chained before `resize()`, because performing decode-time reduction first would violate that operation order.
+After the shortcut, Gin recomputes independent horizontal/vertical shrink factors from the actual decoded dimensions. If those factors are both 1, no final resize runs and the kernel is bypassed. If any fractional or rounding residual remains on either axis, the final resize runs and the selected kernel applies. Enlargements do not use these reduction shortcuts. `fill` with only one specified dimension normally has no common reduction and therefore no loader shortcut; with both dimensions it uses only the reduction common to both axes and leaves the axis-specific residual to the final resize. Crop/embed coordinates are calculated only after the actual resized and rotated dimensions are known. The shortcut is disabled when an explicit rotation was chained before `resize()`, because performing decode-time reduction first would violate that operation order.
 
 ## Errors
 
@@ -204,19 +219,21 @@ Validation and normal processing propagate pipeline errors with the same stable 
 4. Load with `vips.Image.newFromBuffer` using `fail_on: 2`.
 5. Read width, height and page count before materializing the image. Multi-frame input is processed through its first frame by default in this version.
 6. Reject if `width * height` exceeds `limitInputPixels`, unless explicitly unlimited.
-7. For strong reductions, reload JPEG with integer `shrink` or WebP with fractional `scale` when those loaders can usefully reduce decode work. JPEG exact integer reductions use the next smaller shrink factor, matching sharp's libjpeg rounding workaround. PNG has no equivalent fast path in this implementation. This shortcut is not used when an explicit rotation was chained before `resize()`.
+7. For strong reductions, calculate initial horizontal/vertical shrink factors in the pre-resize coordinate system and reload JPEG with integer `shrink` or WebP with fractional `scale` using only their common reduction. JPEG exact integer reductions use the next smaller shrink factor, matching sharp's libjpeg rounding workaround. PNG has no equivalent fast path in this implementation. This shortcut is not used when an explicit rotation was chained before `resize()`.
 8. Apply ICC conversion to sRGB for JPEG only when needed. sRGB inputs without a profile, or with a functionally equivalent sRGB profile, skip the transform.
-9. Calculate one uniform scale: `min` of the axis scales for `fit: 'inside'` or `max` for `fit: 'cover'`; with `withoutEnlargement` the scale never exceeds `1`. When automatic orientation or a pre-resize right-angle rotation swaps axes, the scale uses the visually oriented dimensions. If decode-time reduction already produced exactly the requested dimensions, the scale is 1 and the kernel-specific final pass is skipped.
-10. If an explicit rotation was chained before `resize()`, apply pending automatic EXIF orientation first and then the explicit `rot90`/`rot180`/`rot270` operation. This preserves chain order before resizing.
-11. Run the residual resize when the scale is not 1.
-12. If automatic EXIF orientation was requested and has not already been applied by the pre-resize path, apply `autorot()` after resizing. This preserves the historically verified Sharp-equivalent output for the common automatic-orientation pipeline.
-13. If an explicit rotation was chained after `resize()`, apply its `rot90`/`rot180`/`rot270` operation after automatic orientation.
-14. For `fit: 'cover'`, clamp the requested rectangle to the current pixels and extract it with `extractArea` using the normalized position. This crop is deliberately after step 13 to reproduce sharp's native pipeline order.
-15. Export with `writeToBuffer('.jpg' | '.png' | '.webp', options)`; JPEG/WebP use `Q` because that is how the wasm-vips API exposes quality. Optional encoder controls map to `optimize_coding`, `compression`, `filter` and `effort` only when explicitly supplied, except that JPEG keeps the existing `optimize_coding: true` default.
-16. Strip privacy metadata from all output formats. JPEG uses `keep: 0`; PNG/WebP use `keep: 8` so EXIF/XMP/IPTC/other metadata are removed while the ICC profile required for correct color is preserved.
-17. Explicitly release intermediate images with `delete()` in reverse order.
+9. If an explicit rotation was chained before `resize()`, apply pending automatic EXIF orientation first and then the explicit `rot90`/`rot180`/`rot270` operation. This preserves chain order before resizing.
+10. Recalculate horizontal/vertical shrink factors from the dimensions at this exact point. Target axes are swapped only when a 90/270-degree automatic EXIF orientation is still pending for the post-resize rotation path; a post-resize explicit rotation never affects this calculation.
+11. If the image has alpha and either shrink factor differs from 1, premultiply alpha and cast back to the original band format before interpolation.
+12. Run the residual resize as `resize(1 / hshrink, { vscale: 1 / vshrink, kernel })` when either axis changes.
+13. If automatic EXIF orientation was requested and has not already been applied by the pre-resize path, apply `autorot()` after resizing.
+14. If an explicit rotation was chained after `resize()`, apply its `rot90`/`rot180`/`rot270` operation after automatic orientation.
+15. For `fit: 'cover'`, clamp the requested rectangle to the current pixels and extract it with `extractArea` using the normalized position. For `fit: 'contain'`, build the alpha-aware background vector, add opaque alpha to an opaque input when the background is translucent, and call `embed` at the normalized position. Both operations are deliberately after step 14 to reproduce sharp's native pipeline order.
+16. Reverse alpha premultiplication and cast back to the original band format when step 11 ran.
+17. Export with `writeToBuffer('.jpg' | '.png' | '.webp', options)`; JPEG/WebP use `Q` because that is how the wasm-vips API exposes quality. Optional encoder controls map to `optimize_coding`, `compression`, `filter` and `effort` only when explicitly supplied, except that JPEG keeps the existing `optimize_coding: true` default.
+18. Strip privacy metadata from all output formats. JPEG uses `keep: 0`; PNG/WebP use `keep: 8` so EXIF/XMP/IPTC/other metadata are removed while the ICC profile required for correct color is preserved.
+19. Explicitly release intermediate images with `delete()` in reverse order.
 
-The implementation uses uniform scale on both axes (`resize(scale, { vscale: scale })`). Historical comparison evidence is in `COMPARISON.md`; strong-reduction outputs intentionally changed when shrink-on-load was introduced.
+The implementation now uses independent horizontal/vertical scales where sharp requires them; uniform fits pass equal values on both axes. Historical comparison evidence is in `COMPARISON.md`; strong-reduction outputs intentionally changed when shrink-on-load was introduced.
 
 ## Compatibility and initial limits
 
@@ -229,7 +246,7 @@ The implementation uses uniform scale on both axes (`resize(scale, { vscale: sca
 
 - Gin is not published on npm. The build prepares a private package artifact, but publication and the final npm name/scope require separate owner permission.
 - Gin's own code uses Apache-2.0 with the generic holder `Gin contributors`, without personal data.
-- `THIRD_PARTY_NOTICES.md` identifies name, version, authors/attribution, license, source and use of wasm-vips, libvips, sharp, package lint tools and the libraries bundled in the trimmed engine.
+- `THIRD_PARTY_NOTICES.md` identifies name, version, authors/attribution, license, source and use of wasm-vips, libvips, sharp, `@img/colour`, package lint tools and the libraries bundled in the trimmed engine.
 - `licenses/` preserves legal texts without modification. `npm run build` copies `LICENSE`, `THIRD_PARTY_NOTICES.md` and that directory to the demo `dist`; the Vite plugin generates an HTML index so the demo's "Licenses" link also works under a subpath. The npm package artifact includes those notices at the package root through `files`, while the library output keeps the wasm-vips-generated notices under `dist/lib/vips/`.
 - The engine is a custom trimmed wasm-vips/libvips build kept in `engine/`; `scripts/build-engine.sh` documents and reproduces its exact upstream commit plus local build-configuration patch. The WASM remains a separate replaceable asset in both the demo output (`dist/assets`) and package output (`dist/lib/assets`).
 - No Sharp code was copied; sharp remains limited to development, fixtures and comparisons.

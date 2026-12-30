@@ -22,4 +22,4 @@ export {
   type WebpOptions
 } from './gin.js';
 export type { MetadataResult, OutputFormat, RotationAngle } from './messages.js';
-export type { CoverPosition } from './resize.js';
+export type { CoverPosition, ResizeBackground, ResizeFit, ResizePosition } from './resize.js';

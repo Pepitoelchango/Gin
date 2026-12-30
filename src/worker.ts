@@ -14,7 +14,15 @@ interface VipsImage {
   readonly width: number;
   readonly height: number;
   readonly interpretation: string;
+  readonly bands: number;
+  readonly format: string;
   autorot(): VipsImage;
+  hasAlpha(): boolean;
+  embed(left: number, top: number, width: number, height: number, options: { extend: string; background: number[] }): VipsImage;
+  premultiply(): VipsImage;
+  unpremultiply(): VipsImage;
+  bandjoin(values: number[]): VipsImage;
+  cast(format: string): VipsImage;
   extractArea(left: number, top: number, width: number, height: number): VipsImage;
   rot90(): VipsImage;
   rot180(): VipsImage;
@@ -459,37 +467,59 @@ function validateResponse(request: WorkerRequest, engine: VipsEngine): WorkerRes
   }
 }
 
-function rotationSwapsAxes(angle: RotationAngle | undefined): boolean {
-  return angle === 90 || angle === 270;
+type ResizeOperation = NonNullable<NonNullable<WorkerRequest['pipeline']>['resize']>;
+
+function resolveShrink(
+  width: number,
+  height: number,
+  resize: ResizeOperation,
+  targetWidth: number,
+  targetHeight: number
+): [number, number] {
+  let hshrink = 1;
+  let vshrink = 1;
+  if (targetWidth > 0 && targetHeight > 0) {
+    hshrink = width / targetWidth;
+    vshrink = height / targetHeight;
+    if (resize.fit === 'cover' || resize.fit === 'outside') {
+      if (hshrink < vshrink) {
+        vshrink = hshrink;
+      } else {
+        hshrink = vshrink;
+      }
+    } else if (resize.fit === 'contain' || resize.fit === 'inside') {
+      if (hshrink > vshrink) {
+        vshrink = hshrink;
+      } else {
+        hshrink = vshrink;
+      }
+    }
+  } else if (targetWidth > 0) {
+    hshrink = width / targetWidth;
+    if (resize.fit !== 'fill') {
+      vshrink = hshrink;
+    }
+  } else if (targetHeight > 0) {
+    vshrink = height / targetHeight;
+    if (resize.fit !== 'fill') {
+      hshrink = vshrink;
+    }
+  }
+
+  if (resize.withoutEnlargement) {
+    hshrink = Math.max(1, hshrink);
+    vshrink = Math.max(1, vshrink);
+  }
+  return [Math.min(hshrink, width), Math.min(vshrink, height)];
 }
 
-function resizeScale(
-  image: VipsImage,
-  resize: NonNullable<WorkerRequest['pipeline']>['resize'],
-  orientation: number,
-  preResizeRotation?: RotationAngle
-): number {
-  if (resize === undefined) {
-    return 1;
+function resizeShrink(image: VipsImage, resize: ResizeOperation, orientation: number, preResizeRotation?: RotationAngle): [number, number] {
+  let targetWidth = resize.width ?? 0;
+  let targetHeight = resize.height ?? 0;
+  if (preResizeRotation === undefined && orientation >= 5 && orientation <= 8) {
+    [targetWidth, targetHeight] = [targetHeight, targetWidth];
   }
-  let swapsAxes = orientation >= 5 && orientation <= 8;
-  if (rotationSwapsAxes(preResizeRotation)) {
-    swapsAxes = !swapsAxes;
-  }
-  const resizeWidth = swapsAxes ? image.height : image.width;
-  const resizeHeight = swapsAxes ? image.width : image.height;
-  const scales: number[] = [];
-  if (resize.width !== undefined) {
-    scales.push(resize.width / resizeWidth);
-  }
-  if (resize.height !== undefined) {
-    scales.push(resize.height / resizeHeight);
-  }
-  let scale = resize.fit === 'cover' ? Math.max(...scales) : Math.min(...scales);
-  if (resize.withoutEnlargement) {
-    scale = Math.min(scale, 1);
-  }
-  return scale;
+  return resolveShrink(image.width, image.height, resize, targetWidth, targetHeight);
 }
 
 function calculateCropOffsets(
@@ -525,27 +555,86 @@ function calculateCropOffsets(
   }
 }
 
+function calculateEmbedOffsets(
+  inputWidth: number,
+  inputHeight: number,
+  outputWidth: number,
+  outputHeight: number,
+  position: number
+): [number, number] {
+  const horizontalCenter = Math.trunc((outputWidth - inputWidth) / 2);
+  const verticalCenter = Math.trunc((outputHeight - inputHeight) / 2);
+  const horizontalRight = outputWidth - inputWidth;
+  const verticalBottom = outputHeight - inputHeight;
+  switch (position) {
+    case 1:
+      return [horizontalCenter, 0];
+    case 2:
+      return [horizontalRight, verticalCenter];
+    case 3:
+      return [horizontalCenter, verticalBottom];
+    case 4:
+      return [0, verticalCenter];
+    case 5:
+      return [horizontalRight, 0];
+    case 6:
+      return [horizontalRight, verticalBottom];
+    case 7:
+      return [0, verticalBottom];
+    case 8:
+      return [0, 0];
+    default:
+      return [horizontalCenter, verticalCenter];
+  }
+}
+
+function is16Bit(image: VipsImage): boolean {
+  return image.interpretation === 'rgb16' || image.interpretation === 'grey16';
+}
+
+function resizeBackground(image: VipsImage, rgba: [number, number, number, number], premultiplied: boolean): number[] {
+  const multiplier = is16Bit(image) ? 256 : 1;
+  const background: number[] =
+    image.bands > 2
+      ? [rgba[0] * multiplier, rgba[1] * multiplier, rgba[2] * multiplier]
+      : [(0.2126 * rgba[0] + 0.7152 * rgba[1] + 0.0722 * rgba[2]) * multiplier];
+  const colourBands = background.length;
+  if (rgba[3] < 255 || image.hasAlpha()) {
+    const extraBands = image.bands > 4 ? image.bands - 3 : 1;
+    for (let index = 0; index < extraBands; index += 1) {
+      background.push(rgba[3] * multiplier);
+    }
+  }
+  if (premultiplied && background.length >= 3) {
+    const alphaScale = rgba[3] / 255;
+    for (let index = 0; index < colourBands; index += 1) {
+      background[index] = (background[index] ?? 0) * alphaScale;
+    }
+  }
+  return background;
+}
+
 function preloadForResize(request: WorkerRequest, engine: VipsEngine, image: VipsImage, orientation: number): VipsImage | null {
   const pipeline = request.pipeline;
   if (pipeline?.resize === undefined || pipeline.rotateBeforeResize === true) {
     return null;
   }
-  const scale = resizeScale(image, pipeline.resize, orientation);
-  if (scale >= 1) {
+  const [hshrink, vshrink] = resizeShrink(image, pipeline.resize, orientation);
+  const commonShrink = Math.min(hshrink, vshrink);
+  if (commonShrink <= 1) {
     return null;
   }
   const format = detectFormat(request.bytes);
   if (format === 'jpeg') {
-    const reduction = 1 / scale;
-    let shrink = reduction >= 8 ? 8 : reduction >= 4 ? 4 : reduction >= 2 ? 2 : 1;
-    if (shrink > 1 && Math.floor(reduction) === shrink) {
+    let shrink = commonShrink >= 8 ? 8 : commonShrink >= 4 ? 4 : commonShrink >= 2 ? 2 : 1;
+    if (shrink > 1 && Math.floor(commonShrink) === shrink) {
       shrink /= 2;
     }
     if (shrink > 1) {
       return engine.Image.jpegloadBuffer(request.bytes, { shrink, fail_on: 2 });
     }
   } else if (format === 'webp') {
-    return engine.Image.webploadBuffer(request.bytes, { scale, fail_on: 2 });
+    return engine.Image.webploadBuffer(request.bytes, { scale: 1 / commonShrink, fail_on: 2 });
   }
   return null;
 }
@@ -590,7 +679,6 @@ function processImage(request: WorkerRequest, engine: VipsEngine): WorkerRespons
     }
 
     const rotateBeforeResize = pipeline.rotateBeforeResize === true ? pipeline.rotate : undefined;
-    const scale = pipeline.resize === undefined ? 1 : resizeScale(image, pipeline.resize, orientation, rotateBeforeResize);
     let autorotationApplied = false;
     if (rotateBeforeResize !== undefined) {
       if (pipeline.autorotate) {
@@ -602,11 +690,23 @@ function processImage(request: WorkerRequest, engine: VipsEngine): WorkerRespons
       images.push(image);
     }
 
+    let shouldPremultiplyAlpha = false;
+    let premultiplyFormat = image.format;
     if (pipeline.resize !== undefined) {
-      if (scale !== 1) {
-        image = image.resize(scale, {
-          vscale: scale,
-          ...(pipeline.resize?.kernel === undefined ? {} : { kernel: pipeline.resize.kernel })
+      const [hshrink, vshrink] = resizeShrink(image, pipeline.resize, orientation, rotateBeforeResize);
+      const shouldResize = hshrink !== 1 || vshrink !== 1;
+      premultiplyFormat = image.format;
+      shouldPremultiplyAlpha = image.hasAlpha() && shouldResize;
+      if (shouldPremultiplyAlpha) {
+        image = image.premultiply();
+        images.push(image);
+        image = image.cast(premultiplyFormat);
+        images.push(image);
+      }
+      if (shouldResize) {
+        image = image.resize(1 / hshrink, {
+          vscale: 1 / vshrink,
+          ...(pipeline.resize.kernel === undefined ? {} : { kernel: pipeline.resize.kernel })
         });
         images.push(image);
       }
@@ -630,6 +730,34 @@ function processImage(request: WorkerRequest, engine: VipsEngine): WorkerRespons
         image = image.extractArea(left, top, outputWidth, outputHeight);
         images.push(image);
       }
+    }
+
+    if (pipeline.resize?.fit === 'contain') {
+      const inputWidth = image.width;
+      const inputHeight = image.height;
+      const outputWidth = pipeline.resize.width ?? inputWidth;
+      const outputHeight = pipeline.resize.height ?? inputHeight;
+      if (inputWidth !== outputWidth || inputHeight !== outputHeight) {
+        const background = resizeBackground(image, pipeline.resize.background, shouldPremultiplyAlpha);
+        if (pipeline.resize.background[3] < 255 && !image.hasAlpha()) {
+          const multiplier = is16Bit(image) ? 256 : 1;
+          image = image.bandjoin([255 * multiplier]);
+          images.push(image);
+        }
+        const [left, top] = calculateEmbedOffsets(inputWidth, inputHeight, outputWidth, outputHeight, pipeline.resize.position);
+        image = image.embed(left, top, Math.max(inputWidth, outputWidth), Math.max(inputHeight, outputHeight), {
+          extend: 'background',
+          background
+        });
+        images.push(image);
+      }
+    }
+
+    if (shouldPremultiplyAlpha) {
+      image = image.unpremultiply();
+      images.push(image);
+      image = image.cast(premultiplyFormat);
+      images.push(image);
     }
 
     const options: Record<string, number | boolean> = {};

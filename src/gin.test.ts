@@ -1,13 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import gin, { processImage } from './gin.js';
-import { coverPositionValues, normalizeCoverPosition } from './resize.js';
+import { coverPositionValues, normalizeCoverPosition, normalizeResizeBackground } from './resize.js';
 
 const input = new Uint8Array([0xff, 0xd8, 0xff]);
 
 describe('API validation', () => {
   it('rejects resize without dimensions or unsupported fit, kernel and position values', () => {
     expect(() => gin(input).resize({})).toThrow('resize requires width, height or both.');
-    expect(() => gin(input).resize({ width: 100, fit: 'fill' as never })).toThrow('fit must be one of: inside, cover.');
+    expect(() => gin(input).resize({ width: 100, fit: 'bad' as never })).toThrow(
+      'fit must be one of: inside, cover, contain, fill, outside.'
+    );
+    for (const fit of ['inside', 'cover', 'contain', 'fill', 'outside'] as const) {
+      expect(() => gin(input).resize({ width: 100, fit })).not.toThrow();
+    }
     expect(() => gin(input).resize({ width: 100, kernel: 'bad' as never })).toThrow(
       'kernel must be one of: lanczos3, lanczos2, mks2013, mks2021.'
     );
@@ -42,6 +47,20 @@ describe('API validation', () => {
       expect(normalizeCoverPosition(position)).toBe(value);
       expect(() => gin(input).resize({ width: 100, fit: 'cover', position: position as never })).not.toThrow();
     }
+  });
+
+  it('normalizes resize backgrounds like sharp and rejects invalid colours', () => {
+    expect(normalizeResizeBackground(undefined)).toEqual([0, 0, 0, 255]);
+    expect(normalizeResizeBackground({ r: 20, g: 80, b: 160 })).toEqual([20, 80, 160, 255]);
+    expect(normalizeResizeBackground({ r: 255, g: 0, b: 0, alpha: 0.5 })).toEqual([255, 0, 0, 128]);
+    expect(normalizeResizeBackground('red')).toEqual([255, 0, 0, 255]);
+    expect(normalizeResizeBackground('rgba(20, 80, 160, 0.5)')).toEqual([20, 80, 160, 128]);
+    expect(normalizeResizeBackground('#10203080')).toEqual([16, 32, 48, 128]);
+    expect(() => normalizeResizeBackground('notacolor')).toThrow('background must be a valid colour object or string.');
+    expect(() => normalizeResizeBackground(42 as never)).toThrow('background must be a colour object or string.');
+    expect(() => gin(input).resize({ width: 100, fit: 'contain', background: 'notacolor' })).toThrow(
+      'background must be a valid colour object or string.'
+    );
   });
 
   it('rejects unsupported explicit rotation angles', () => {

@@ -24,7 +24,7 @@ The screenshot shows the included demo using `e2e/fixtures/exif6-1200x800.jpg`: 
 
 1. Reads JPEG, PNG and WebP metadata.
 2. Automatically applies EXIF orientation and can rotate explicitly by 90, 180 or 270 degrees.
-3. Resizes with `fit: 'inside'` or crops with `fit: 'cover'`, optionally avoiding enlargement.
+3. Resizes with proportional `inside`, `outside`, crop-to-cover `cover`, canvas `contain` or independent-axis `fill`, optionally avoiding enlargement.
 4. Exports as JPEG, PNG or WebP.
 5. Returns bytes or `Blob`, with real dimensions.
 6. Detects input types by magic bytes rather than declared MIME type.
@@ -46,6 +46,7 @@ The screenshot shows the included demo using `e2e/fixtures/exif6-1200x800.jpg`: 
 | Vitest | Unit tests |
 | Playwright | Real tests in Chromium, Firefox and WebKit |
 | sharp | Development only: generate fixtures and compare outputs in Node |
+| @img/colour | Parse and normalize resize canvas colours before sending them to the worker |
 | Biome | Development only: lint and formatting |
 | publint / @arethetypeswrong/cli | Development only: npm package metadata and type-resolution lint |
 
@@ -167,22 +168,42 @@ await gin(file).rotate().rotate(90).jpeg({ quality: 82 }).toBlob();
 
 Chain order matters between explicit rotation and resize. For a 1200 × 800 input, `.rotate(90).resize({ width: 320 })` produces 320 × 480, while `.resize({ width: 320 }).rotate(90)` produces 213 × 320. These cases are verified byte-for-byte against sharp in Chromium, Firefox and WebKit.
 
-## Resize fit and cover crop
+## Resize fit, crop and canvas
 
-`resize()` keeps `fit: 'inside'` as its default, so existing pipelines are unchanged. `fit: 'cover'` preserves aspect ratio with the larger scale needed to cover the requested width and height, then crops the excess pixels:
+`resize()` keeps `fit: 'inside'` as its default, so existing pipelines are unchanged. When both width and height are present, the five geometric fits are:
+
+| Fit | Behaviour | Final dimensions |
+|---|---|---|
+| `inside` | Preserve aspect ratio with the strongest reduction needed to fit inside both dimensions. | At most the requested rectangle; no crop or canvas. |
+| `cover` | Preserve aspect ratio with the weakest reduction needed to cover both dimensions, then crop the excess. | Normally exactly the requested rectangle; smaller only when `withoutEnlargement` limits available pixels. |
+| `contain` | Preserve aspect ratio like `inside`, then embed the result on the requested canvas. | Exactly the requested rectangle, including when `withoutEnlargement` leaves the image unscaled. |
+| `fill` | Stretch width and height independently, ignoring input aspect ratio. | Exactly the requested width/height when both are present. |
+| `outside` | Preserve aspect ratio with the weakest reduction, but do not crop. | At least the requested rectangle in both axes. |
+
+For example, a 1200 × 800 input resized to 400 × 300 produces approximately 400 × 267 with `inside`, exactly 400 × 300 with `cover`, `contain` and `fill`, and 450 × 300 with `outside` (subject to integer pixel rounding).
+
+With only one target dimension, every fit except `fill` preserves aspect ratio from that dimension. `fill` deliberately does not scale the unspecified axis: the same 1200 × 800 input with `{ width: 400, fit: 'fill' }` becomes 400 × 800, and with only `{ height: 300 }` it becomes 1200 × 300.
+
+`position` applies to `cover` cropping and `contain` canvas placement. It defaults to `centre`; `center` is an exact alias. The CSS-like positions are `top`, `right top`, `right`, `right bottom`, `bottom`, `left bottom`, `left` and `left top`. The equivalent gravity names are `north`, `northeast`, `east`, `southeast`, `south`, `southwest`, `west` and `northwest`. Dynamic `entropy` and `attention` crops are not available in this version.
+
+`background` applies to `contain` and defaults to opaque black. It accepts `{ r, g, b, alpha }` objects with alpha in the 0-1 range, CSS colour strings such as `'red'`, `'#10203080'` and `'rgba(20, 80, 160, 0.5)'`, parsed with `@img/colour` in the main thread before worker dispatch:
 
 ```ts
 await gin(file)
-  .resize({ width: 400, height: 300, fit: 'cover', position: 'right top' })
-  .jpeg({ quality: 82 })
+  .resize({
+    width: 400,
+    height: 300,
+    fit: 'contain',
+    position: 'right top',
+    background: { r: 20, g: 80, b: 160, alpha: 0.5 }
+  })
+  .png()
   .toBlob();
 ```
 
-`position` defaults to `centre`; `center` is an exact alias. The CSS-like positions are `top`, `right top`, `right`, `right bottom`, `bottom`, `left bottom`, `left` and `left top`. The equivalent gravity names are `north`, `northeast`, `east`, `southeast`, `south`, `southwest`, `west` and `northwest`. Dynamic `entropy` and `attention` crops are not available in this version.
+With `withoutEnlargement`, Gin never scales up. For `cover`, a smaller resulting image makes the crop clamp to the available pixels, so output dimensions can be smaller than requested. For `contain`, the unscaled image is still placed on the full requested canvas. Alpha-bearing images are premultiplied before resizing and unpremultiplied after rotation/crop/embed, matching sharp's interpolation semantics; translucent contain backgrounds therefore remain correct instead of darkening or fringing twice.
 
-With only one target dimension, cover scales from that dimension and the other dimension remains proportional. With `withoutEnlargement`, the scale never exceeds 1; if the resulting image is smaller than the requested cover rectangle, the crop is clamped to the available pixels, so output dimensions can be smaller than requested.
-
-Cover cropping follows the same operation order observed in sharp. If explicit rotation was chained before `resize()`, rotation happens before scaling and cropping. If it was chained after `resize()`, scaling happens first, then rotation, and the cover crop still uses the original target afterward. For a 1200 × 800 input and a 400 × 300 cover target, `.rotate(90).resize(...)` produces 400 × 300, while `.resize(...).rotate(90)` produces 300 × 300. These cases are covered by byte-for-byte comparisons against sharp.
+Crop/embed ordering follows sharp's native pipeline rather than intuitive chain order. If explicit rotation was chained before `resize()`, automatic orientation and that rotation happen physically before scaling. If explicit rotation was chained after `resize()`, scaling happens first, then rotation, and crop/embed still uses the original target afterward. Pending EXIF orientation swaps the target axes only for the resize calculation when the rotation is a 90/270-degree orientation; a post-resize explicit rotation never changes the resize calculation. These cases, including EXIF orientation with `fill`, are covered by byte-for-byte comparisons against sharp.
 
 ## Cancellation and progress
 
@@ -226,7 +247,7 @@ await gin(file).webp({ quality: 82, effort: 2 }).toBlob();
 | `mks2013` | Magic Kernel Sharp 2013; sharp and computationally efficient, with slight built-in sharpening. | Gibbs ringing is restrained compared with `mks2021`, although the extra sharpening can emphasize edge contrast. | Sharpened high-frequency edges can increase compressed size; in the verified PNG case it was close to `lanczos2`. |
 | `mks2021` | Magic Kernel Sharp 2021; spectrally flatter and avoids appreciable extra sharpening. | It can show more Gibbs ringing at sharp edges than `mks2013`, while the measured corpus showed less overshoot than `lanczos3`. | Neutral rendering can compress well; in the verified PNG case it was the smallest kernel output by four bytes. |
 
-For the documented verification case (`alpha-640x420.png` reduced to 200 × 131 and encoded as PNG compression 6), the encoded sizes were 71,798 bytes for `lanczos3`, 71,302 for `lanczos2`, 71,352 for `mks2013` and 71,298 for `mks2021`. These numbers describe one synthetic image, not a universal ordering. Each of those four outputs was byte-for-byte identical in Chromium, Firefox and WebKit in the verification run.
+For the documented verification case (`alpha-640x420.png` reduced to 200 × 131 and encoded as PNG compression 6), the encoded sizes were 33,005 bytes for `lanczos3`, 32,838 for `lanczos2`, 32,734 for `mks2013` and 32,838 for `mks2021`. The equal `lanczos2`/`mks2021` lengths do not imply equal bytes. These numbers describe one synthetic image, not a universal ordering. Browser tests compare all four outputs byte-for-byte against sharp.
 
 The kernel only affects the final resize operation. Decode-time reduction can legitimately bypass it. JPEG input may be reloaded with integer shrink factors 2, 4 or 8, and WebP input may be reloaded with a fractional decoder scale. When that decoder-produced image already has exactly the requested output dimensions, no final resize runs and the kernel has no effect. If a residual scale remains, the final resize runs and the selected kernel applies. PNG has no equivalent decode-time shortcut in this implementation, and enlargements never use these reduction shortcuts.
 
@@ -266,6 +287,10 @@ The main thread compiles the WASM module once and shares the compiled module wit
 | `resize({ width, height })` | Available | dimensions verified |
 | `fit: 'inside'` | Available | unchanged default fit |
 | `fit: 'cover'` | Available | positions, aliases, rotation order and formats compared byte-for-byte against sharp |
+| `fit: 'contain'` | Available | positions, backgrounds, alpha and rotation order compared byte-for-byte against sharp |
+| `fit: 'fill'` | Available | independent axes, one-dimensional cases, EXIF/rotation and strong reduction compared byte-for-byte against sharp |
+| `fit: 'outside'` | Available | proportional output and strong reduction compared byte-for-byte against sharp |
+| `contain` background | Available | opaque/translucent object and CSS-string colours normalized and compared byte-for-byte |
 | `withoutEnlargement` | Available | no-enlarge and enlarge-allowed verified |
 | `jpeg({ quality, optimizeCoding })` | Available | quality 82 and coding option verified |
 | `png({ compression, filter })` | Available | export, alpha, compression and filters verified |
@@ -280,7 +305,6 @@ The main thread compiles the WASM module once and shares the compiled module wit
 | `preheat()` | Available | engine initialization before first operation verified |
 | Licenses in `dist` | Available | demo link verified under a subpath and package notices included |
 | npm package artifact | Available | entrypoint, declarations, pack lint and static `/lib/gin.js` processing verified |
-| `fit` other than `inside`/`cover` | Not available | outside current scope |
 | `entropy`/`attention` crop | Not available | outside current scope |
 | Rotation by arbitrary angle | Not available | outside current scope |
 | HEIC / AVIF | Not available | outside current scope |
@@ -366,7 +390,7 @@ In the verified reference case, Gin and sharp produced the same dimensions (**60
 ## Known limits
 
 - Only JPEG, PNG and WebP are supported.
-- Only `fit: 'inside'` and `fit: 'cover'` are implemented; `contain`, `fill`, `outside`, `entropy` and `attention` are not available.
+- `fit: 'inside'`, `cover`, `contain`, `fill` and `outside` are implemented; dynamic `entropy` and `attention` crops are not available.
 - Explicit rotation is limited to 90, 180 and 270 degrees clockwise; arbitrary angles are not implemented.
 - The trimmed engine omits HEIF, AVIF, JPEG XL, SVG, TIFF, GIF and other out-of-scope codecs/helpers.
 - The WASM binary dominates initial weight.

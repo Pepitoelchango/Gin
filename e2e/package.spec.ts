@@ -23,8 +23,14 @@ test('package entrypoint processes through dist assets byte-for-byte like sharp'
       format: 'jpeg',
       quality: 82
     });
+    const contain = await module
+      .default(new Uint8Array(jpeg))
+      .resize({ width: 400, height: 300, fit: 'contain', background: 'rgba(255, 0, 0, 0.5)' })
+      .png({ compression: 6, filter: 'none' })
+      .toBuffer();
     return {
       bytes: Array.from(new Uint8Array(await output.data.arrayBuffer())),
+      containBytes: Array.from(contain.data),
       width: output.width,
       height: output.height,
       format: output.format,
@@ -37,12 +43,20 @@ test('package entrypoint processes through dist assets byte-for-byte like sharp'
     .resize({ width: 400, height: 300, fit: 'inside', withoutEnlargement: true })
     .jpeg({ quality: 82 })
     .toBuffer();
+  const expectedContain = await sharp(Buffer.from(jpegBytes))
+    .resize({ width: 400, height: 300, fit: 'contain', background: 'rgba(255, 0, 0, 0.5)' })
+    .png({ compressionLevel: 6, adaptiveFiltering: false })
+    .toBuffer();
+  const packageSource = await readFile('dist/lib/gin.js', 'utf8');
 
   expect(result.width).toBe(400);
   expect(result.height).toBe(267);
   expect(result.format).toBe('jpeg');
   expect(result.errorName).toBe('GinError');
   expect(result.bytes).toEqual(Array.from(expected));
+  expect(result.containBytes).toEqual(Array.from(expectedContain));
+  expect(packageSource).not.toContain('@img/colour');
+  expect(/^import(?:\s|\{|\*|[A-Za-z"'])/.test(packageSource)).toBe(false);
 
   const paths = requests.map((request) => new URL(request).pathname);
   expect(paths.some((requestPath) => requestPath.startsWith('/lib/assets/') && requestPath.endsWith('.js'))).toBe(true);

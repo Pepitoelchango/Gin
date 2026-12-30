@@ -1,3 +1,4 @@
+import color from '@img/colour';
 import { GinError } from './errors.js';
 
 export type CoverPosition =
@@ -19,6 +20,10 @@ export type CoverPosition =
   | 'southwest'
   | 'west'
   | 'northwest';
+
+export type ResizePosition = CoverPosition;
+export type ResizeFit = 'inside' | 'cover' | 'contain' | 'fill' | 'outside';
+export type ResizeBackground = string | { r: number; g: number; b: number; alpha?: number };
 
 export const coverPositionValues: Record<CoverPosition, number> = {
   centre: 0,
@@ -53,4 +58,26 @@ export function normalizeCoverPosition(position: string | undefined): number {
     throw new GinError('GIN_INPUT_TYPE', `position must be one of: ${validPositions}.`);
   }
   return value;
+}
+
+export function normalizeResizeBackground(background: ResizeBackground | undefined): [number, number, number, number] {
+  if (background === undefined) {
+    return [0, 0, 0, 255];
+  }
+  const validType =
+    (typeof background === 'object' && background !== null) ||
+    (typeof background === 'string' && background.length >= 3 && background.length <= 200);
+  if (!validType) {
+    throw new GinError('GIN_INPUT_TYPE', 'background must be a colour object or string.');
+  }
+  try {
+    const parsed = color(background);
+    const rgba: [number, number, number, number] = [parsed.red(), parsed.green(), parsed.blue(), Math.round(parsed.alpha() * 255)];
+    if (!rgba.every((component) => Number.isFinite(component))) {
+      throw new Error('non-finite colour component');
+    }
+    return rgba;
+  } catch {
+    throw new GinError('GIN_INPUT_TYPE', 'background must be a valid colour object or string.');
+  }
 }
