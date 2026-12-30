@@ -353,6 +353,145 @@ test('cover resize positions match sharp byte for byte', async ({ page }) => {
   expect(results).toEqual(expected);
 });
 
+test('smartcrop entropy and attention match sharp byte for byte', async ({ page }) => {
+  await openDevPage(page);
+  const jpegBytes = await fixtureBytes('sample-1200x800.jpg');
+  const alphaBytes = await fixtureBytes('alpha-640x420.png');
+  const exifBytes = await fixtureBytes('metadata-rich.jpg');
+
+  const expectedInfo = async (data: Buffer): Promise<{ base64: string; width: number; height: number }> => {
+    const metadata = await sharp(data).metadata();
+    return { base64: data.toString('base64'), width: metadata.width ?? 0, height: metadata.height ?? 0 };
+  };
+  const jpegOutput = (input: Buffer, position: 'entropy' | 'attention') =>
+    sharp(input).resize({ width: 200, height: 200, fit: 'cover', position }).jpeg({ quality: 82, progressive: false }).toBuffer();
+  const pngOutput = (input: Buffer, position: 'entropy' | 'attention') =>
+    sharp(input)
+      .resize({ width: 200, height: 200, fit: 'cover', position })
+      .png({ compressionLevel: 6, adaptiveFiltering: false })
+      .toBuffer();
+
+  const expected = {
+    jpegEntropy: await expectedInfo(await jpegOutput(Buffer.from(jpegBytes), 'entropy')),
+    jpegAttention: await expectedInfo(await jpegOutput(Buffer.from(jpegBytes), 'attention')),
+    pngEntropy: await expectedInfo(await pngOutput(Buffer.from(alphaBytes), 'entropy')),
+    pngAttention: await expectedInfo(await pngOutput(Buffer.from(alphaBytes), 'attention')),
+    exifEntropy: await expectedInfo(
+      await sharp(Buffer.from(exifBytes))
+        .rotate()
+        .resize({ width: 100, height: 100, fit: 'cover', position: 'entropy' })
+        .jpeg({ quality: 82, progressive: false })
+        .toBuffer()
+    ),
+    insideEntropy: await expectedInfo(
+      await sharp(Buffer.from(jpegBytes))
+        .resize({ width: 400, height: 300, fit: 'inside', position: 'entropy' })
+        .png({ compressionLevel: 6, adaptiveFiltering: false })
+        .toBuffer()
+    ),
+    fillAttention: await expectedInfo(
+      await sharp(Buffer.from(jpegBytes))
+        .resize({ width: 400, height: 300, fit: 'fill', position: 'attention' })
+        .png({ compressionLevel: 6, adaptiveFiltering: false })
+        .toBuffer()
+    ),
+    outsideEntropy: await expectedInfo(
+      await sharp(Buffer.from(jpegBytes))
+        .resize({ width: 400, height: 300, fit: 'outside', position: 'entropy' })
+        .png({ compressionLevel: 6, adaptiveFiltering: false })
+        .toBuffer()
+    ),
+    containEntropy: await expectedInfo(
+      await sharp(Buffer.from(jpegBytes))
+        .resize({ width: 400, height: 300, fit: 'contain', position: 'entropy' })
+        .png({ compressionLevel: 6, adaptiveFiltering: false })
+        .toBuffer()
+    ),
+    containAttention: await expectedInfo(
+      await sharp(Buffer.from(jpegBytes))
+        .resize({ width: 400, height: 300, fit: 'contain', position: 'attention' })
+        .png({ compressionLevel: 6, adaptiveFiltering: false })
+        .toBuffer()
+    )
+  };
+
+  const results = await page.evaluate(
+    async ({ jpeg, alpha, exif }) => {
+      const { default: gin } = await import('/src' + '/gin.ts');
+      const encode = (bytes: Uint8Array): string => {
+        let binary = '';
+        for (let index = 0; index < bytes.length; index += 8192) {
+          binary += String.fromCharCode(...bytes.subarray(index, index + 8192));
+        }
+        return btoa(binary);
+      };
+      const pack = async (promise: Promise<{ data: Uint8Array; width: number; height: number }>) => {
+        const output = await promise;
+        return { base64: encode(output.data), width: output.width, height: output.height };
+      };
+      const jpegInput = new Uint8Array(jpeg);
+      const alphaInput = new Uint8Array(alpha);
+      const exifInput = new Uint8Array(exif);
+      return {
+        jpegEntropy: await pack(
+          gin(jpegInput).resize({ width: 200, height: 200, fit: 'cover', position: 'entropy' }).jpeg({ quality: 82 }).toBuffer()
+        ),
+        jpegAttention: await pack(
+          gin(jpegInput).resize({ width: 200, height: 200, fit: 'cover', position: 'attention' }).jpeg({ quality: 82 }).toBuffer()
+        ),
+        pngEntropy: await pack(
+          gin(alphaInput)
+            .resize({ width: 200, height: 200, fit: 'cover', position: 'entropy' })
+            .png({ compression: 6, filter: 'none' })
+            .toBuffer()
+        ),
+        pngAttention: await pack(
+          gin(alphaInput)
+            .resize({ width: 200, height: 200, fit: 'cover', position: 'attention' })
+            .png({ compression: 6, filter: 'none' })
+            .toBuffer()
+        ),
+        exifEntropy: await pack(
+          gin(exifInput).rotate().resize({ width: 100, height: 100, fit: 'cover', position: 'entropy' }).jpeg({ quality: 82 }).toBuffer()
+        ),
+        insideEntropy: await pack(
+          gin(jpegInput)
+            .resize({ width: 400, height: 300, fit: 'inside', position: 'entropy' })
+            .png({ compression: 6, filter: 'none' })
+            .toBuffer()
+        ),
+        fillAttention: await pack(
+          gin(jpegInput)
+            .resize({ width: 400, height: 300, fit: 'fill', position: 'attention' })
+            .png({ compression: 6, filter: 'none' })
+            .toBuffer()
+        ),
+        outsideEntropy: await pack(
+          gin(jpegInput)
+            .resize({ width: 400, height: 300, fit: 'outside', position: 'entropy' })
+            .png({ compression: 6, filter: 'none' })
+            .toBuffer()
+        ),
+        containEntropy: await pack(
+          gin(jpegInput)
+            .resize({ width: 400, height: 300, fit: 'contain', position: 'entropy' })
+            .png({ compression: 6, filter: 'none' })
+            .toBuffer()
+        ),
+        containAttention: await pack(
+          gin(jpegInput)
+            .resize({ width: 400, height: 300, fit: 'contain', position: 'attention' })
+            .png({ compression: 6, filter: 'none' })
+            .toBuffer()
+        )
+      };
+    },
+    { jpeg: jpegBytes, alpha: alphaBytes, exif: exifBytes }
+  );
+
+  expect(results).toEqual(expected);
+});
+
 test('cover crop matches sharp after rotation order and in png and webp encodings', async ({ page }) => {
   await openDevPage(page);
   const jpegBytes = await fixtureBytes('sample-1200x800.jpg');

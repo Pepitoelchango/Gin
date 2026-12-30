@@ -59,6 +59,20 @@ test('animated WebP defaults preserve all frames and animated false or static fo
     const batchSingleFrameOutput = await processBatch([inputBytes], { format: 'webp', animated: false });
     const pixelLimitFailure = await capture(gin(inputBytes, { limitInputPixels: 5000 }).webp().toBuffer());
     const singleFramePixelLimit = await gin(inputBytes, { animated: false, limitInputPixels: 5000 }).jpeg().toBuffer();
+    const entropyFailure = await capture(
+      gin(inputBytes).resize({ width: 32, height: 32, fit: 'cover', position: 'entropy' }).webp().toBuffer()
+    );
+    const attentionFailure = await capture(
+      gin(inputBytes).resize({ width: 32, height: 32, fit: 'cover', position: 'attention' }).webp().toBuffer()
+    );
+    const entropyFirstFrameOutput = await gin(inputBytes, { animated: false })
+      .resize({ width: 32, height: 32, fit: 'cover', position: 'entropy' })
+      .webp()
+      .toBuffer();
+    const attentionJpegOutput = await gin(inputBytes)
+      .resize({ width: 32, height: 32, fit: 'cover', position: 'attention' })
+      .jpeg()
+      .toBuffer();
 
     return {
       animated: { base64: encode(animatedOutput.data), width: animatedOutput.width, height: animatedOutput.height },
@@ -77,7 +91,11 @@ test('animated WebP defaults preserve all frames and animated false or static fo
         height: batchSingleFrameOutput[0].height
       },
       pixelLimitFailure,
-      singleFramePixelLimit: { width: singleFramePixelLimit.width, height: singleFramePixelLimit.height }
+      singleFramePixelLimit: { width: singleFramePixelLimit.width, height: singleFramePixelLimit.height },
+      entropyFailure,
+      attentionFailure,
+      entropyFirstFrame: { width: entropyFirstFrameOutput.width, height: entropyFirstFrameOutput.height },
+      attentionJpeg: { width: attentionJpegOutput.width, height: attentionJpegOutput.height }
     };
   }, Array.from(input));
 
@@ -102,6 +120,12 @@ test('animated WebP defaults preserve all frames and animated false or static fo
   expect(result.pixelLimitFailure.code).toBe('GIN_PIXEL_LIMIT');
   expect(result.pixelLimitFailure.message).toContain('6144 pixels across 2 frame(s)');
   expect(result.singleFramePixelLimit).toEqual({ width: 64, height: 48 });
+  expect(result.entropyFailure.code).toBe('GIN_INPUT_TYPE');
+  expect(result.attentionFailure.code).toBe('GIN_INPUT_TYPE');
+  expect(result.entropyFailure.message).toContain('not supported for animated multipage WebP output');
+  expect(result.attentionFailure.message).toContain('not supported for animated multipage WebP output');
+  expect(result.entropyFirstFrame).toEqual({ width: 32, height: 32 });
+  expect(result.attentionJpeg).toEqual({ width: 32, height: 32 });
 });
 
 test('animated inside and fill resize match sharp byte for byte with and without exact preload', async ({ page }) => {
