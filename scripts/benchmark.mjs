@@ -586,8 +586,7 @@ function aggregateNetworkPhase(samples, phase) {
   };
 }
 
-async function launchPersistentBrowser(browserType) {
-  const profileDir = await mkdtemp(path.join(os.tmpdir(), 'gin-startup-profile-'));
+async function launchPersistentBrowserOnce(browserType, profileDir) {
   const launchStarted = performance.now();
   try {
     const context = await browserType.launchPersistentContext(profileDir, { headless: true });
@@ -606,6 +605,22 @@ async function launchPersistentBrowser(browserType) {
     await rm(profileDir, { recursive: true, force: true });
     throw error;
   }
+}
+
+async function launchPersistentBrowser(browserType) {
+  let lastError;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const profileDir = await mkdtemp(path.join(os.tmpdir(), 'gin-startup-profile-'));
+    try {
+      return {
+        ...(await launchPersistentBrowserOnce(browserType, profileDir)),
+        launchAttempts: attempt
+      };
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError;
 }
 
 async function evaluateColdUse(page, definition, usePreheat) {
@@ -644,6 +659,7 @@ async function measureCacheSample(browserType, serverHandle, definition, experim
       iteration,
       experiment,
       browserLaunchMs: launched.browserLaunchMs,
+      launchAttempts: launched.launchAttempts,
       first: {
         navigationMs: firstNavigationMs,
         use: firstUse,
@@ -716,6 +732,7 @@ async function measureColdStartsPersistent(browserType, url, definition, count, 
       samples.push({
         iteration,
         browserLaunchMs: launched.browserLaunchMs,
+        launchAttempts: launched.launchAttempts,
         navigationMs,
         ...firstUse,
         approximateEndToEndMs:
@@ -950,7 +967,9 @@ async function runStartupAudit(fixtures, cases) {
           'explicit reload in a separate persistent profile'
         ],
         compression: compressionConfig,
-        quick: QUICK
+        quick: QUICK,
+        browserLaunchRetry:
+          'each persistent browser launch was retried at most twice after a process-level launch failure; only successful launches entered samples'
       },
       fixtures: fixtures.filter((fixture) => fixture.id === 'jpeg-media'),
       artifactInventory,
