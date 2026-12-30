@@ -161,9 +161,18 @@ await gin(file).webp({ quality: 82, effort: 2 }).toBlob();
 
 ## Resize kernels
 
-`resize()` accepts an optional `kernel`: `'lanczos3'` (the unchanged default), `'lanczos2'`, `'mks2013'` or `'mks2021'`. Measured results on the test corpus showed `'mks2021'` reducing ringing/overshoot compared with `'lanczos3'` while keeping similar sharpness, with small-case timing differences within noise and large-image cost roughly neutral to a few percent depending on browser. `'mks2013'` was sharper but produced more ringing; `'lanczos2'` was softer.
+`resize()` accepts an optional `kernel`: `'lanczos3'` (the unchanged default), `'lanczos2'`, `'mks2013'` or `'mks2021'`. The kernel changes resampling, not the target dimensions. It can indirectly change compressed byte size because sharpening, ringing and retained high-frequency detail affect how well JPEG, PNG or WebP encoders compress the result; format, quality and image content remain the dominant factors.
 
-The kernel only affects the final resize operation. Loader shortcuts can legitimately bypass it: WebP input loaded at the exact target scale needs no final resize, and JPEG reductions that exactly match integer shrink factors can also skip the residual resize.
+| Kernel | Reduction character | Halos and ringing | Compressed-output tendency |
+|---|---|---|---|
+| `lanczos3` | Sharp traditional default with three lobes. | Its negative lobes can overshoot around hard edges, so halos are possible; measured corpus output showed more overshoot than `mks2021`. | Preserved detail and overshoot can cost bytes; in the verified PNG case it was the largest kernel output. |
+| `lanczos2` | Two-lobe Lanczos; softer than `lanczos3`. | Lower overshoot/halo risk than `lanczos3`, at the cost of some sharpness. | Softer output often compresses slightly smaller, but this is content-dependent. |
+| `mks2013` | Magic Kernel Sharp 2013; sharp and computationally efficient, with slight built-in sharpening. | Gibbs ringing is restrained compared with `mks2021`, although the extra sharpening can emphasize edge contrast. | Sharpened high-frequency edges can increase compressed size; in the verified PNG case it was close to `lanczos2`. |
+| `mks2021` | Magic Kernel Sharp 2021; spectrally flatter and avoids appreciable extra sharpening. | It can show more Gibbs ringing at sharp edges than `mks2013`, while the measured corpus showed less overshoot than `lanczos3`. | Neutral rendering can compress well; in the verified PNG case it was the smallest kernel output by four bytes. |
+
+For the documented verification case (`alpha-640x420.png` reduced to 200 × 131 and encoded as PNG compression 6), the encoded sizes were 71,798 bytes for `lanczos3`, 71,302 for `lanczos2`, 71,352 for `mks2013` and 71,298 for `mks2021`. These numbers describe one synthetic image, not a universal ordering. Each of those four outputs was byte-for-byte identical in Chromium, Firefox and WebKit in the verification run.
+
+The kernel only affects the final resize operation. Decode-time reduction can legitimately bypass it. JPEG input may be reloaded with integer shrink factors 2, 4 or 8, and WebP input may be reloaded with a fractional decoder scale. When that decoder-produced image already has exactly the requested output dimensions, no final resize runs and the kernel has no effect. If a residual scale remains, the final resize runs and the selected kernel applies. PNG has no equivalent decode-time shortcut in this implementation, and enlargements never use these reduction shortcuts.
 
 ## Architecture
 

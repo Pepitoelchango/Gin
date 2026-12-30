@@ -114,7 +114,7 @@ const advanced = await gin(input)
 - `metadata()`: returns format, width, height, page count and whether the image is animated.
 - `validate()`: optional full-decode validation. It forces decoding through image statistics, includes all frames of multi-frame input, applies the pixel limit to total frame pixels, discards the results and returns the same metadata on success. It is not the default because it sacrifices lazy-load and memory advantages.
 - `rotate()` with no arguments: applies EXIF orientation (`autorot` from libvips).
-- `resize()`: accepts `width`, `height`, `fit: 'inside'`, `withoutEnlargement` and optional `kernel` (`lanczos3` default, `lanczos2`, `mks2013`, `mks2021`). Kernel choice applies only when a final resize operation runs after any loader shortcut.
+- `resize()`: accepts `width`, `height`, `fit: 'inside'`, `withoutEnlargement` and optional `kernel` (`lanczos3` default, `lanczos2`, `mks2013`, `mks2021`). Kernel choice applies only when a final resize operation runs after any loader shortcut; it does not change target dimensions.
 - `jpeg({ quality, optimizeCoding })`, `png({ compression, filter })` and `webp({ quality, effort })`. Encoder defaults remain unchanged when the new optional fields are omitted.
 - `toBuffer()` and `toBlob()`: execute the chain and return bytes plus resulting width and height.
 - `signal` cancels queued or active work. Aborting active work terminates its worker and the pool recreates capacity lazily.
@@ -122,6 +122,27 @@ const advanced = await gin(input)
 - Implemented defaults: `limitInputPixels: 40_000_000`, `timeoutMs: 10_000`, JPEG format, `fit: 'inside'` and `withoutEnlargement: false`.
 - `limitInputPixels: false` explicitly disables the input pixel limit. `maxPixels` remains as a compatibility alias.
 - `quality` is an integer from 1 to 100 for JPEG and WebP; PNG does not receive quality in this version. If quality is omitted, the libvips exporter default is used. JPEG `optimizeCoding` defaults to `true`; PNG `compression` accepts 0-9 and `filter` maps to the libpng filter bitmask; WebP `effort` accepts 0-6.
+
+## Resize kernels and decode-time reduction
+
+The four exposed kernels are the libvips kernels `lanczos3`, `lanczos2`, `mks2013` and `mks2021`. `lanczos3` remains the default because it is the established libvips default and changing it would alter existing output bytes. The public choice is intentionally explicit.
+
+| Kernel | Design notes | Halo/ringing trade-off | Compressed-output effect |
+|---|---|---|---|
+| `lanczos3` | Three-lobe Lanczos, sharp traditional interpolation and unchanged default. | Negative lobes can overshoot at hard edges; visible halos are possible. The measured comparison corpus showed more overshoot than `mks2021`. | More retained detail and overshoot can increase encoded size. |
+| `lanczos2` | Two-lobe Lanczos, softer than `lanczos3`. | Lower overshoot/halo risk than `lanczos3`, with lower sharpness. | Softer output often compresses smaller, though content and encoder settings dominate. |
+| `mks2013` | Magic Kernel Sharp 2013, sharp and efficient, with slight built-in sharpening. | The Magic Kernel documentation describes less Gibbs ringing than `mks2021`, while the sharpening step can emphasize edge contrast. | Extra edge contrast/high-frequency content can increase encoded size. |
+| `mks2021` | Magic Kernel Sharp 2021, spectrally flatter and without appreciable extra sharpening. | The Magic Kernel documentation describes more Gibbs ringing at sharp edges than `mks2013`; the Gin comparison corpus still showed less overshoot than `lanczos3`. | Neutral rendering can compress well, but there is no universal byte-size ordering. |
+
+The kernel is not an encoder setting. It only changes the pixels supplied to the encoder. Compressed bytes therefore change only indirectly: ringing, sharpening and retained high-frequency detail are harder to compress than smooth or softened output. In the current documented verification case (`alpha-640x420.png` reduced to 200 × 131 and encoded as PNG compression 6), sizes were 71,798 bytes (`lanczos3`), 71,302 (`lanczos2`), 71,352 (`mks2013`) and 71,298 (`mks2021`). Those figures are evidence for that synthetic case only. The four outputs were byte-for-byte identical across Chromium, Firefox and WebKit in the verification run, matching the engine determinism already recorded in `COMPARISON.md`.
+
+`kernel` applies only to the final `resize(scale, { vscale: scale, kernel })` operation. For strong reductions Gin first attempts a loader shortcut:
+
+- JPEG: `jpegloadBuffer` with integer `shrink` 2, 4 or 8 when the requested reduction reaches that factor.
+- WebP: `webploadBuffer` with the fractional decoder `scale`.
+- PNG: no equivalent shortcut in this implementation.
+
+After the shortcut, Gin recomputes the scale from the actual decoded dimensions. If those dimensions already match the requested output dimensions exactly, the residual scale is 1 and no final resize runs, so the kernel is bypassed. If any fractional or rounding residual remains, the final resize runs and the selected kernel applies. Enlargements do not use these reduction shortcuts.
 
 ## Errors
 
@@ -149,7 +170,7 @@ Validation and normal processing propagate pipeline errors with the same stable 
 7. For strong reductions, reload JPEG with integer `shrink` or WebP with fractional `scale` when those loaders can usefully reduce decode work. PNG has no equivalent fast path in this implementation.
 8. Apply ICC conversion to sRGB for JPEG only when needed. sRGB inputs without a profile, or with a functionally equivalent sRGB profile, skip the transform.
 9. Apply `autorot()` when `rotate()` is invoked.
-10. Calculate one scale for `fit: 'inside'`; with `withoutEnlargement` the scale never exceeds `1`.
+10. Calculate one scale for `fit: 'inside'`; with `withoutEnlargement` the scale never exceeds `1`. If decode-time reduction already produced exactly the requested dimensions, the scale is 1 and the kernel-specific final pass is skipped.
 11. Export with `writeToBuffer('.jpg' | '.png' | '.webp', options)`; JPEG/WebP use `Q` because that is how the wasm-vips API exposes quality. Optional encoder controls map to `optimize_coding`, `compression`, `filter` and `effort` only when explicitly supplied, except that JPEG keeps the existing `optimize_coding: true` default.
 12. Strip privacy metadata from all output formats. JPEG uses `keep: 0`; PNG/WebP use `keep: 8` so EXIF/XMP/IPTC/other metadata are removed while the ICC profile required for correct color is preserved.
 13. Explicitly release intermediate images with `delete()` in reverse order.
