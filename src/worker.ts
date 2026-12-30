@@ -35,6 +35,10 @@ interface VipsImage {
   getTypeof(name: string): number;
   getInt(name: string): number;
   getBlob(name: string): Uint8Array;
+  getArrayInt(name: string): number[];
+  copy(): VipsImage;
+  setInt(name: string, value: number): void;
+  setArrayInt(name: string, value: number[]): void;
   delete(): void;
 }
 
@@ -49,6 +53,7 @@ interface VipsEngine {
     newFromBuffer(data: Uint8Array, strOptions?: string, options?: Record<string, number | boolean>): VipsImage;
     jpegloadBuffer(data: Uint8Array, options?: Record<string, number | boolean>): VipsImage;
     webploadBuffer(data: Uint8Array, options?: Record<string, number | boolean>): VipsImage;
+    arrayjoin(images: VipsImage[], options?: { across?: number }): VipsImage;
   };
 }
 
@@ -350,6 +355,14 @@ function operationFailure(id: number, error: unknown): WorkerFailure {
   };
 }
 
+function countsAllInputPages(request: WorkerRequest, format: OutputFormat, pages: number): boolean {
+  return (
+    pages > 1 &&
+    (request.kind === 'validate' ||
+      (request.kind === 'process' && format === 'webp' && request.pipeline?.format === 'webp' && request.animated !== false))
+  );
+}
+
 function inspectImage(request: WorkerRequest, engine: VipsEngine): InspectedImage | WorkerFailure {
   reportWorkerProgress(request.id, 'decoding');
   const format = detectFormat(request.bytes);
@@ -369,13 +382,16 @@ function inspectImage(request: WorkerRequest, engine: VipsEngine): InspectedImag
     const height = image.height;
     const pages = image.getTypeof('n-pages') === 0 ? 1 : image.getInt('n-pages');
 
-    if (request.limitInputPixels !== null && width * height > request.limitInputPixels) {
+    const countedPages = countsAllInputPages(request, format, pages) ? pages : 1;
+    const inputPixels = width * height * countedPages;
+    if (request.limitInputPixels !== null && inputPixels > request.limitInputPixels) {
       image.delete();
+      const frameDetail = countedPages > 1 ? ` across ${countedPages} frame(s)` : '';
       return {
         id: request.id,
         ok: false,
         code: 'GIN_PIXEL_LIMIT',
-        message: `The image has ${width * height} pixels and exceeds the limit of ${request.limitInputPixels}.`
+        message: `The image has ${inputPixels} pixels${frameDetail} and exceeds the limit of ${request.limitInputPixels}.`
       };
     }
 
@@ -431,15 +447,6 @@ function validateResponse(request: WorkerRequest, engine: VipsEngine): WorkerRes
   try {
     reportWorkerProgress(request.id, 'processing');
     let image = inspected.image;
-    const totalValidationPixels = inspected.metadata.width * inspected.metadata.height * inspected.metadata.pages;
-    if (request.limitInputPixels !== null && totalValidationPixels > request.limitInputPixels) {
-      return {
-        id: request.id,
-        ok: false,
-        code: 'GIN_PIXEL_LIMIT',
-        message: `The image has ${totalValidationPixels} pixels across ${inspected.metadata.pages} frame(s) and exceeds the limit of ${request.limitInputPixels}.`
-      };
-    }
     if (inspected.metadata.pages > 1) {
       const allFrames = engine.Image.newFromBuffer(request.bytes, '', { fail_on: 2, n: -1 });
       images[0] = allFrames;
@@ -513,13 +520,19 @@ function resolveShrink(
   return [Math.min(hshrink, width), Math.min(vshrink, height)];
 }
 
-function resizeShrink(image: VipsImage, resize: ResizeOperation, orientation: number, preResizeRotation?: RotationAngle): [number, number] {
+function resizeShrink(
+  image: VipsImage,
+  resize: ResizeOperation,
+  orientation: number,
+  preResizeRotation?: RotationAngle,
+  logicalHeight = image.height
+): [number, number] {
   let targetWidth = resize.width ?? 0;
   let targetHeight = resize.height ?? 0;
   if (preResizeRotation === undefined && orientation >= 5 && orientation <= 8) {
     [targetWidth, targetHeight] = [targetHeight, targetWidth];
   }
-  return resolveShrink(image.width, image.height, resize, targetWidth, targetHeight);
+  return resolveShrink(image.width, logicalHeight, resize, targetWidth, targetHeight);
 }
 
 function calculateCropOffsets(
@@ -614,12 +627,151 @@ function resizeBackground(image: VipsImage, rgba: [number, number, number, numbe
   return background;
 }
 
-function preloadForResize(request: WorkerRequest, engine: VipsEngine, image: VipsImage, orientation: number): VipsImage | null {
+function metadataInt(image: VipsImage, name: string): number | undefined {
+  return image.getTypeof(name) === 0 ? undefined : image.getInt(name);
+}
+
+function pageHeightOf(image: VipsImage): number {
+  return metadataInt(image, 'page-height') ?? image.height;
+}
+
+function pageCountOf(image: VipsImage): number {
+  return metadataInt(image, 'n-pages') ?? 1;
+}
+
+function roundTiesToEven(value: number): number {
+  const lower = Math.floor(value);
+  const fraction = value - lower;
+  if (fraction < 0.5) {
+    return lower;
+  }
+  if (fraction > 0.5) {
+    return lower + 1;
+  }
+  return lower % 2 === 0 ? lower : lower + 1;
+}
+
+function splitMultipageFrames(image: VipsImage, pageHeight: number, nPages: number, images: VipsImage[]): VipsImage[] {
+  const frames: VipsImage[] = [];
+  for (let index = 0; index < nPages; index += 1) {
+    const frame = image.extractArea(0, pageHeight * index, image.width, pageHeight);
+    images.push(frame);
+    frames.push(frame);
+  }
+  return frames;
+}
+
+function joinMultipageFrames(engine: VipsEngine, frames: VipsImage[], images: VipsImage[]): VipsImage {
+  const assembled = engine.Image.arrayjoin(frames, { across: 1 });
+  images.push(assembled);
+  return assembled;
+}
+
+function transformMultipage(
+  engine: VipsEngine,
+  image: VipsImage,
+  pageHeight: number,
+  nPages: number,
+  images: VipsImage[],
+  transform: (frame: VipsImage) => VipsImage
+): VipsImage {
+  const transformedFrames = splitMultipageFrames(image, pageHeight, nPages, images).map((frame) => {
+    const transformed = transform(frame);
+    images.push(transformed);
+    return transformed;
+  });
+  return joinMultipageFrames(engine, transformedFrames, images);
+}
+
+function cropMultipage(
+  engine: VipsEngine,
+  image: VipsImage,
+  left: number,
+  top: number,
+  width: number,
+  height: number,
+  nPages: number,
+  pageHeight: number,
+  images: VipsImage[]
+): VipsImage {
+  if (top === 0 && height === pageHeight) {
+    const cropped = image.extractArea(left, 0, width, image.height);
+    images.push(cropped);
+    return cropped;
+  }
+  const frames: VipsImage[] = [];
+  for (let index = 0; index < nPages; index += 1) {
+    const frame = image.extractArea(left, pageHeight * index + top, width, height);
+    images.push(frame);
+    frames.push(frame);
+  }
+  return joinMultipageFrames(engine, frames, images);
+}
+
+function embedMultipage(
+  engine: VipsEngine,
+  image: VipsImage,
+  left: number,
+  top: number,
+  width: number,
+  height: number,
+  background: number[],
+  nPages: number,
+  pageHeight: number,
+  images: VipsImage[]
+): VipsImage {
+  const frames = splitMultipageFrames(image, pageHeight, nPages, images).map((frame) => {
+    const embedded = frame.embed(left, top, width, height, { extend: 'background', background });
+    images.push(embedded);
+    return embedded;
+  });
+  return joinMultipageFrames(engine, frames, images);
+}
+
+function rotateMultipage(
+  engine: VipsEngine,
+  image: VipsImage,
+  angle: RotationAngle,
+  pageHeight: number,
+  nPages: number,
+  images: VipsImage[]
+): { image: VipsImage; pageHeight: number } {
+  const rotated = transformMultipage(engine, image, pageHeight, nPages, images, (frame) =>
+    angle === 90 ? frame.rot90() : angle === 180 ? frame.rot180() : frame.rot270()
+  );
+  return { image: rotated, pageHeight: angle === 180 ? pageHeight : image.width };
+}
+
+function autorotateMultipage(
+  engine: VipsEngine,
+  image: VipsImage,
+  orientation: number,
+  pageHeight: number,
+  nPages: number,
+  images: VipsImage[]
+): { image: VipsImage; pageHeight: number } {
+  const rotated = transformMultipage(engine, image, pageHeight, nPages, images, (frame) => frame.autorot());
+  return { image: rotated, pageHeight: orientation >= 5 && orientation <= 8 ? image.width : pageHeight };
+}
+
+function preloadForResize(
+  request: WorkerRequest,
+  engine: VipsEngine,
+  image: VipsImage,
+  orientation: number,
+  animatedMultipage: boolean
+): VipsImage | null {
   const pipeline = request.pipeline;
   if (pipeline?.resize === undefined || pipeline.rotateBeforeResize === true) {
     return null;
   }
-  const [hshrink, vshrink] = resizeShrink(image, pipeline.resize, orientation);
+  const [hshrink, vshrink] = resizeShrink(
+    image,
+    pipeline.resize,
+    orientation,
+    undefined,
+    animatedMultipage ? pageHeightOf(image) : image.height
+  );
   const commonShrink = Math.min(hshrink, vshrink);
   if (commonShrink <= 1) {
     return null;
@@ -634,7 +786,11 @@ function preloadForResize(request: WorkerRequest, engine: VipsEngine, image: Vip
       return engine.Image.jpegloadBuffer(request.bytes, { shrink, fail_on: 2 });
     }
   } else if (format === 'webp') {
-    return engine.Image.webploadBuffer(request.bytes, { scale: 1 / commonShrink, fail_on: 2 });
+    return engine.Image.webploadBuffer(request.bytes, {
+      scale: 1 / commonShrink,
+      fail_on: 2,
+      ...(animatedMultipage ? { n: -1 } : {})
+    });
   }
   return null;
 }
@@ -659,10 +815,63 @@ function processImage(request: WorkerRequest, engine: VipsEngine): WorkerRespons
     reportWorkerProgress(request.id, 'processing');
     let image = inspected.image;
     const pipeline = request.pipeline;
+    const animatedMultipage =
+      inspected.metadata.format === 'webp' && inspected.metadata.pages > 1 && pipeline.format === 'webp' && request.animated !== false;
+    let nPages = animatedMultipage ? inspected.metadata.pages : 1;
+    let pageHeight = image.height;
+    let animationDelay: number[] = [];
+    let animationLoop: number | undefined;
+
+    if (animatedMultipage) {
+      const allFrames = engine.Image.newFromBuffer(request.bytes, '', { fail_on: 2, n: -1 });
+      if (allFrames.getTypeof('delay') !== 0) {
+        animationDelay = allFrames.getArrayInt('delay');
+      }
+      animationLoop = metadataInt(allFrames, 'loop');
+      images[0] = allFrames;
+      try {
+        image.delete();
+      } catch {
+        // Best-effort cleanup.
+      }
+      image = allFrames;
+      pageHeight = pageHeightOf(image);
+      nPages = pageCountOf(image);
+    }
+
+    const rotateRightAngle = (angle: RotationAngle): void => {
+      const inputWidth = image.width;
+      if (animatedMultipage) {
+        const rotated = rotateMultipage(engine, image, angle, pageHeight, nPages, images);
+        image = rotated.image;
+        pageHeight = rotated.pageHeight;
+      } else {
+        image = angle === 90 ? image.rot90() : angle === 180 ? image.rot180() : image.rot270();
+        images.push(image);
+        pageHeight = angle === 180 ? pageHeight : inputWidth;
+      }
+    };
 
     const orientation = pipeline.autorotate && image.getTypeof('orientation') !== 0 ? image.getInt('orientation') : 1;
+    const applyAutorotation = (): void => {
+      if (orientation === 1) {
+        return;
+      }
+      if (animatedMultipage) {
+        const rotated = autorotateMultipage(engine, image, orientation, pageHeight, nPages, images);
+        image = rotated.image;
+        pageHeight = rotated.pageHeight;
+      } else {
+        const inputWidth = image.width;
+        image = image.autorot();
+        images.push(image);
+        if (orientation >= 5 && orientation <= 8) {
+          pageHeight = inputWidth;
+        }
+      }
+    };
 
-    const preloaded = preloadForResize(request, engine, image, orientation);
+    const preloaded = preloadForResize(request, engine, image, orientation, animatedMultipage);
     if (preloaded !== null) {
       images[0] = preloaded;
       try {
@@ -671,6 +880,10 @@ function processImage(request: WorkerRequest, engine: VipsEngine): WorkerRespons
         // Best-effort cleanup.
       }
       image = preloaded;
+      pageHeight = pageHeightOf(image);
+      if (animatedMultipage) {
+        nPages = pageCountOf(image);
+      }
     }
 
     if (pipeline.format === 'jpeg' && needsIccTransform(image)) {
@@ -682,18 +895,21 @@ function processImage(request: WorkerRequest, engine: VipsEngine): WorkerRespons
     let autorotationApplied = false;
     if (rotateBeforeResize !== undefined) {
       if (pipeline.autorotate) {
-        image = image.autorot();
-        images.push(image);
+        applyAutorotation();
         autorotationApplied = true;
       }
-      image = rotateBeforeResize === 90 ? image.rot90() : rotateBeforeResize === 180 ? image.rot180() : image.rot270();
-      images.push(image);
+      rotateRightAngle(rotateBeforeResize);
     }
 
     let shouldPremultiplyAlpha = false;
     let premultiplyFormat = image.format;
     if (pipeline.resize !== undefined) {
-      const [hshrink, vshrink] = resizeShrink(image, pipeline.resize, orientation, rotateBeforeResize);
+      const [hshrink, logicalVshrink] = resizeShrink(image, pipeline.resize, orientation, rotateBeforeResize, pageHeight);
+      const targetPageHeight = Math.max(1, roundTiesToEven(pageHeight / logicalVshrink));
+      let vshrink = logicalVshrink;
+      if (animatedMultipage && nPages > 1 && image.height > pageHeight) {
+        vshrink = image.height / (targetPageHeight * nPages);
+      }
       const shouldResize = hshrink !== 1 || vshrink !== 1;
       premultiplyFormat = image.format;
       shouldPremultiplyAlpha = image.hasAlpha() && shouldResize;
@@ -710,31 +926,37 @@ function processImage(request: WorkerRequest, engine: VipsEngine): WorkerRespons
         });
         images.push(image);
       }
+      pageHeight = targetPageHeight;
     }
 
     if (pipeline.autorotate && !autorotationApplied) {
-      image = image.autorot();
-      images.push(image);
+      applyAutorotation();
     }
 
     if (pipeline.rotate !== undefined && rotateBeforeResize === undefined) {
-      image = pipeline.rotate === 90 ? image.rot90() : pipeline.rotate === 180 ? image.rot180() : image.rot270();
-      images.push(image);
+      rotateRightAngle(pipeline.rotate);
     }
 
     if (pipeline.resize?.fit === 'cover') {
-      const outputWidth = Math.min(image.width, pipeline.resize.width ?? image.width);
-      const outputHeight = Math.min(image.height, pipeline.resize.height ?? image.height);
-      if (image.width !== outputWidth || image.height !== outputHeight) {
-        const [left, top] = calculateCropOffsets(image.width, image.height, outputWidth, outputHeight, pipeline.resize.position);
-        image = image.extractArea(left, top, outputWidth, outputHeight);
-        images.push(image);
+      const inputWidth = image.width;
+      const inputHeight = animatedMultipage ? pageHeight : image.height;
+      const outputWidth = Math.min(inputWidth, pipeline.resize.width ?? inputWidth);
+      const outputHeight = Math.min(inputHeight, pipeline.resize.height ?? inputHeight);
+      if (inputWidth !== outputWidth || inputHeight !== outputHeight) {
+        const [left, top] = calculateCropOffsets(inputWidth, inputHeight, outputWidth, outputHeight, pipeline.resize.position);
+        if (animatedMultipage) {
+          image = cropMultipage(engine, image, left, top, outputWidth, outputHeight, nPages, pageHeight, images);
+        } else {
+          image = image.extractArea(left, top, outputWidth, outputHeight);
+          images.push(image);
+        }
+        pageHeight = outputHeight;
       }
     }
 
     if (pipeline.resize?.fit === 'contain') {
       const inputWidth = image.width;
-      const inputHeight = image.height;
+      const inputHeight = animatedMultipage ? pageHeight : image.height;
       const outputWidth = pipeline.resize.width ?? inputWidth;
       const outputHeight = pipeline.resize.height ?? inputHeight;
       if (inputWidth !== outputWidth || inputHeight !== outputHeight) {
@@ -745,11 +967,18 @@ function processImage(request: WorkerRequest, engine: VipsEngine): WorkerRespons
           images.push(image);
         }
         const [left, top] = calculateEmbedOffsets(inputWidth, inputHeight, outputWidth, outputHeight, pipeline.resize.position);
-        image = image.embed(left, top, Math.max(inputWidth, outputWidth), Math.max(inputHeight, outputHeight), {
-          extend: 'background',
-          background
-        });
-        images.push(image);
+        const embeddedWidth = Math.max(inputWidth, outputWidth);
+        const embeddedHeight = Math.max(inputHeight, outputHeight);
+        if (animatedMultipage) {
+          image = embedMultipage(engine, image, left, top, embeddedWidth, embeddedHeight, background, nPages, pageHeight, images);
+        } else {
+          image = image.embed(left, top, embeddedWidth, embeddedHeight, {
+            extend: 'background',
+            background
+          });
+          images.push(image);
+        }
+        pageHeight = embeddedHeight;
       }
     }
 
@@ -758,6 +987,23 @@ function processImage(request: WorkerRequest, engine: VipsEngine): WorkerRespons
       images.push(image);
       image = image.cast(premultiplyFormat);
       images.push(image);
+    }
+
+    if (animatedMultipage) {
+      const exportImage = image.copy();
+      images.push(exportImage);
+      exportImage.setInt('page-height', pageHeight);
+      exportImage.setInt('n-pages', nPages);
+      if (animationDelay.length > 0) {
+        exportImage.setArrayInt(
+          'delay',
+          animationDelay.length === 1 ? Array.from({ length: nPages }, () => animationDelay[0] ?? 0) : animationDelay
+        );
+      }
+      if (animationLoop !== undefined) {
+        exportImage.setInt('loop', animationLoop);
+      }
+      image = exportImage;
     }
 
     const options: Record<string, number | boolean> = {};
@@ -789,7 +1035,7 @@ function processImage(request: WorkerRequest, engine: VipsEngine): WorkerRespons
       kind: 'process',
       data,
       width: image.width,
-      height: image.height,
+      height: animatedMultipage ? pageHeight : image.height,
       format: pipeline.format
     };
   } catch (error) {

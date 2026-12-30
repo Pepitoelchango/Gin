@@ -89,7 +89,9 @@ test('metadata accepts File, Blob, ArrayBuffer and Uint8Array in JPEG, PNG and W
   expect(results.transferredArrayBufferBytes).toBe(0);
   const animatedOutputMetadata = await sharp(Buffer.from(results.animatedOutput as number[])).metadata();
   expect([animatedOutputMetadata.width, animatedOutputMetadata.height]).toEqual([64, 48]);
-  expect(animatedOutputMetadata.pages ?? 1).toBe(1);
+  expect(animatedOutputMetadata.pages ?? 1).toBe(2);
+  expect(animatedOutputMetadata.delay).toEqual([80, 80]);
+  expect(animatedOutputMetadata.loop).toBe(0);
 });
 
 test('preheat initializes the engine before the first image operation', async ({ page }) => {

@@ -101,6 +101,9 @@ describe('API validation', () => {
     expect(() => gin(input, { signal: {} as AbortSignal })).toThrow('signal must be an AbortSignal.');
     expect(() => gin(input, { onProgress: true as never })).toThrow('onProgress must be a function.');
     expect(() => gin(input, { transfer: 1 as never })).toThrow('transfer must be a boolean.');
+    expect(() => gin(input, { animated: 1 as never })).toThrow('animated must be a boolean.');
+    expect(() => gin(input, { animated: true })).not.toThrow();
+    expect(() => gin(input, { animated: false })).not.toThrow();
   });
 
   it('accepts the reference case configuration', () => {

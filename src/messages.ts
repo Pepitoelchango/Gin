@@ -33,6 +33,7 @@ export interface WorkerRequest {
   bytes: Uint8Array;
   wasmModule: WebAssembly.Module | null;
   limitInputPixels: number | null;
+  animated?: boolean;
   pipeline?: PipelineRequest;
 }
 

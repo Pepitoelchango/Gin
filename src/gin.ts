@@ -32,6 +32,8 @@ export interface GinProgress {
 }
 
 export interface GinOptions {
+  /** Decode and export all frames of an animated WebP when writing WebP. The default is true; false keeps only the first frame. */
+  animated?: boolean;
   /** Legacy alias for limitInputPixels. */
   maxPixels?: number;
   limitInputPixels?: number | false;
@@ -105,6 +107,8 @@ export interface BlobResult {
 }
 
 export interface ProcessImageOptions {
+  /** Decode and export all frames of an animated WebP when writing WebP. The default is true; false keeps only the first frame. */
+  animated?: boolean;
   width?: number;
   height?: number;
   withoutEnlargement?: boolean;
@@ -710,6 +714,9 @@ class GinPipeline {
     if (options.transfer !== undefined && typeof options.transfer !== 'boolean') {
       throw new GinError('GIN_INPUT_TYPE', 'transfer must be a boolean.');
     }
+    if (options.animated !== undefined && typeof options.animated !== 'boolean') {
+      throw new GinError('GIN_INPUT_TYPE', 'animated must be a boolean.');
+    }
   }
 
   private pixelLimit(): number | null {
@@ -895,6 +902,7 @@ class GinPipeline {
       bytes,
       wasmModule: null,
       limitInputPixels: this.pixelLimit(),
+      animated: this.options.animated !== false,
       pipeline
     };
     nextId += 1;
@@ -952,6 +960,9 @@ export async function processImage(input: GinInput, options: ProcessImageOptions
   }
   if (options.transfer !== undefined) {
     constructorOptions.transfer = options.transfer;
+  }
+  if (options.animated !== undefined) {
+    constructorOptions.animated = options.animated;
   }
   const pipeline = gin(input, constructorOptions).rotate();
   if (options.width !== undefined || options.height !== undefined) {

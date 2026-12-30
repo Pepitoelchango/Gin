@@ -143,15 +143,16 @@ const advanced = await gin(input)
 - Input: `File`, `Blob`, `ArrayBuffer` or `Uint8Array`. `Blob`/`File` are preferred because they cannot be detached. Byte inputs are copied by default; `transfer: true` explicitly detaches an `ArrayBuffer` or an exact whole-buffer `Uint8Array` backing buffer, while partial/shared-memory views remain copied for safety.
 - `processImage(input, options)`: primary simple API covering orientation, optional inside resize, format/quality and safe input limits; returns `BlobResult`.
 - Named `preheat({ holdMs, timeoutMs })`: explicitly compiles/loads the engine in one worker before the first image operation. It is opt-in rather than import-time work; the idle preheated worker is held for `holdMs` (30,000 ms by default) and then recycled normally. Applications choose when the memory cost is appropriate, commonly during idle page time.
-- `metadata()`: returns format, width, height, page count and whether the image is animated.
+- `metadata()`: returns format, logical frame width and height, page count and whether the image is animated.
 - `validate()`: optional full-decode validation. It forces decoding through image statistics, includes all frames of multi-frame input, applies the pixel limit to total frame pixels, discards the results and returns the same metadata on success. It is not the default because it sacrifices lazy-load and memory advantages.
 - `rotate()` with no arguments: applies EXIF orientation (`autorot` from libvips). `rotate(90)`, `rotate(180)` or `rotate(270)` adds one explicit clockwise right-angle rotation; other angles are rejected and a second explicit rotation is rejected. Automatic EXIF orientation is treated as the initial operation. The explicit angle can follow it, and its order relative to `resize()` is the order in which those methods were chained.
 - `resize()`: accepts `width`, `height`, `fit: 'inside' | 'cover' | 'contain' | 'fill' | 'outside'`, optional `position`, optional contain `background`, `withoutEnlargement` and optional `kernel` (`lanczos3` default, `lanczos2`, `mks2013`, `mks2021`). `fit` remains `inside` by default. Kernel choice applies only when a final resize operation runs after any loader shortcut; it does not change target dimensions.
 - `jpeg({ quality, optimizeCoding })`, `png({ compression, filter })` and `webp({ quality, effort })`. Encoder defaults remain unchanged when the new optional fields are omitted.
-- `toBuffer()` and `toBlob()`: execute the chain and return bytes plus resulting width and height.
+- `toBuffer()` and `toBlob()`: execute the chain and return bytes plus resulting logical frame width and height.
 - `signal` cancels queued or active work. Aborting active work terminates its worker and the pool recreates capacity lazily.
 - `onProgress` receives discrete stages: `queued`, `decoding`, `processing` and `encoding`. `processBatch(inputs, options)` starts at most the worker-pool width at a time, so input bytes are materialized lazily instead of copying a whole large batch up front. It reports completed items as `{ completed, total, index }`; the library does not invent a percentage inside a stage.
-- Implemented defaults: `limitInputPixels: 40_000_000`, `timeoutMs: 10_000`, JPEG format, `fit: 'inside'` and `withoutEnlargement: false`.
+- Implemented defaults: `animated: true`, `limitInputPixels: 40_000_000`, `timeoutMs: 10_000`, JPEG format, `fit: 'inside'` and `withoutEnlargement: false`.
+- `animated` applies when animated WebP input is exported as WebP. The default preserves every frame; `animated: false` explicitly processes only the first frame.
 - `limitInputPixels: false` explicitly disables the input pixel limit. `maxPixels` remains as a compatibility alias.
 - `quality` is an integer from 1 to 100 for JPEG and WebP; PNG does not receive quality in this version. If quality is omitted, the libvips exporter default is used. JPEG `optimizeCoding` defaults to `true`; PNG `compression` accepts 0-9 and `filter` maps to the libpng filter bitmask; WebP `effort` accepts 0-6.
 
@@ -196,6 +197,24 @@ The kernel is not an encoder setting. It only changes the pixels supplied to the
 
 After the shortcut, Gin recomputes independent horizontal/vertical shrink factors from the actual decoded dimensions. If those factors are both 1, no final resize runs and the kernel is bypassed. If any fractional or rounding residual remains on either axis, the final resize runs and the selected kernel applies. Enlargements do not use these reduction shortcuts. `fill` with only one specified dimension normally has no common reduction and therefore no loader shortcut; with both dimensions it uses only the reduction common to both axes and leaves the axis-specific residual to the final resize. Crop/embed coordinates are calculated only after the actual resized and rotated dimensions are known. The shortcut is disabled when an explicit rotation was chained before `resize()`, because performing decode-time reduction first would violate that operation order.
 
+## Animated WebP
+
+libvips represents a multi-frame WebP as one vertical strip: frame width by `pageHeight * nPages`, with `page-height`, `n-pages`, `delay` and `loop` metadata. Gin treats that strip as an engine detail rather than exposing it as the result geometry. The public metadata and processing result use logical per-frame dimensions, even though sharp reports strip dimensions in some animated operations. This is semantic equivalence, not API byte/dimension parity in that metadata field.
+
+Animated processing mode is active only when all of these are true: input format WebP, `pages > 1`, output format WebP and `animated !== false`. In that mode the worker reloads the input with `n: -1` so every frame is present. `animated: false`, static WebP input and JPEG/PNG output use the existing first-frame path. JPEG and PNG are therefore static single-frame outputs by design; Gin does not write an unsupported vertical strip into those formats.
+
+All resize calculations use logical `pageHeight`, never total strip height. WebP decode-time reduction also passes `n: -1`; after any reload the worker reads the reloaded `page-height`. After resolving sharp-compatible horizontal/vertical shrink factors, the target frame height is `rint(pageHeight / vshrink)` with nearest-even rounding for exact ties. For multiple pages Gin recomputes `vshrink = totalStripHeight / (targetPageHeight * nPages)`, reproducing sharp's adjustment so frame boundaries land on integer pixels. Alpha premultiplication and unpremultiplication are unchanged.
+
+Frame-aware operations follow sharp's multipage helpers:
+
+- cover cropping extracts the same rectangle from every frame and reassembles frames with `arrayjoin(..., { across: 1 })`; the width-only fast path crops the whole strip directly.
+- contain embedding embeds each logical frame in the calculated canvas and reassembles in temporal order.
+- explicit 90/180/270-degree rotations and EXIF auto-orientation rotate each frame independently and reassemble in the original order. Rotating the complete strip would corrupt geometry or reverse temporal order. Sharp rejects multi-page rotation, so this behavior is verified semantically rather than by byte equality with Sharp.
+
+Immediately before WebP export Gin copies the final image and explicitly sets final `page-height` and `n-pages`, because operations can make inherited strip metadata stale. Input `delay` and `loop` metadata are copied back onto the export image; a single delay is repeated for all frames, following sharp. Browser tests cover direct re-encode, resize with and without exact WebP preload reduction, fill, cover, contain with translucent alpha background, rotations, EXIF orientation, static JPEG/PNG output, first-frame mode and total-frame pixel limiting.
+
+`limitInputPixels` counts `width * frameHeight * pages` in animated processing mode. It still counts only the first frame when `animated: false` or the output format cannot represent the animation. `validate()` intentionally decodes all frames and applies the total-frame limit once during inspection; its full-decode pass does not count the same pixels a second time. Memory use in animated mode scales with the full strip, not just one logical frame.
+
 ## Errors
 
 Public errors use `GinError` with a stable `code`:
@@ -216,20 +235,20 @@ Validation and normal processing propagate pipeline errors with the same stable 
 1. Convert input to `Uint8Array`; copy by default, or use the caller-owned exact backing buffer when `transfer: true` is explicit.
 2. Transfer that byte buffer to a worker as a transferable. The transferred copy or explicitly donated buffer is detached, never the caller's original buffer in default mode.
 3. Recognize JPEG, PNG and WebP by magic bytes before invoking libvips; declared MIME types are not trusted.
-4. Load with `vips.Image.newFromBuffer` using `fail_on: 2`.
-5. Read width, height and page count before materializing the image. Multi-frame input is processed through its first frame by default in this version.
-6. Reject if `width * height` exceeds `limitInputPixels`, unless explicitly unlimited.
-7. For strong reductions, calculate initial horizontal/vertical shrink factors in the pre-resize coordinate system and reload JPEG with integer `shrink` or WebP with fractional `scale` using only their common reduction. JPEG exact integer reductions use the next smaller shrink factor, matching sharp's libjpeg rounding workaround. PNG has no equivalent fast path in this implementation. This shortcut is not used when an explicit rotation was chained before `resize()`.
+4. Load with `vips.Image.newFromBuffer` using `fail_on: 2` for inspection. In animated WebP-to-WebP mode, reload with `n: -1` so all frames form the engine's vertical strip; otherwise continue with the first-frame image.
+5. Read logical frame width, logical frame height and page count before materializing the image.
+6. Reject if the effective pixel count exceeds `limitInputPixels`, unless explicitly unlimited. The effective count is `width * frameHeight * pages` only for animated processing or validation; first-frame modes count one frame.
+7. For strong reductions, calculate initial horizontal/vertical shrink factors from logical frame dimensions in the pre-resize coordinate system and reload JPEG with integer `shrink` or WebP with fractional `scale` using only their common reduction. Animated WebP preload also passes `n: -1`. JPEG exact integer reductions use the next smaller shrink factor, matching sharp's libjpeg rounding workaround. PNG has no equivalent fast path in this implementation. This shortcut is not used when an explicit rotation was chained before `resize()`.
 8. Apply ICC conversion to sRGB for JPEG only when needed. sRGB inputs without a profile, or with a functionally equivalent sRGB profile, skip the transform.
 9. If an explicit rotation was chained before `resize()`, apply pending automatic EXIF orientation first and then the explicit `rot90`/`rot180`/`rot270` operation. This preserves chain order before resizing.
 10. Recalculate horizontal/vertical shrink factors from the dimensions at this exact point. Target axes are swapped only when a 90/270-degree automatic EXIF orientation is still pending for the post-resize rotation path; a post-resize explicit rotation never affects this calculation.
 11. If the image has alpha and either shrink factor differs from 1, premultiply alpha and cast back to the original band format before interpolation.
-12. Run the residual resize as `resize(1 / hshrink, { vscale: 1 / vshrink, kernel })` when either axis changes.
-13. If automatic EXIF orientation was requested and has not already been applied by the pre-resize path, apply `autorot()` after resizing.
-14. If an explicit rotation was chained after `resize()`, apply its `rot90`/`rot180`/`rot270` operation after automatic orientation.
-15. For `fit: 'cover'`, clamp the requested rectangle to the current pixels and extract it with `extractArea` using the normalized position. For `fit: 'contain'`, build the alpha-aware background vector, add opaque alpha to an opaque input when the background is translucent, and call `embed` at the normalized position. Both operations are deliberately after step 14 to reproduce sharp's native pipeline order.
+12. In animated mode derive the target frame height with nearest-even rounding and adjust vertical shrink against total strip height so frame boundaries remain exact. Run the residual resize as `resize(1 / hshrink, { vscale: 1 / vshrink, kernel })` when either axis changes.
+13. If automatic EXIF orientation was requested and has not already been applied by the pre-resize path, apply `autorot()` after resizing. Animated input applies it frame by frame and reassembles frames in temporal order.
+14. If an explicit rotation was chained after `resize()`, apply its `rot90`/`rot180`/`rot270` operation after automatic orientation. Animated input rotates frames independently rather than rotating the strip as one image.
+15. For `fit: 'cover'`, clamp the requested rectangle to the current logical frame pixels and extract it using the normalized position; animated input crops/reassembles frames. For `fit: 'contain'`, build the alpha-aware background vector, add opaque alpha to an opaque input when the background is translucent, and embed at the normalized position; animated input embeds/reassembles frames. Both operations are deliberately after step 14 to reproduce sharp's native pipeline order.
 16. Reverse alpha premultiplication and cast back to the original band format when step 11 ran.
-17. Export with `writeToBuffer('.jpg' | '.png' | '.webp', options)`; JPEG/WebP use `Q` because that is how the wasm-vips API exposes quality. Optional encoder controls map to `optimize_coding`, `compression`, `filter` and `effort` only when explicitly supplied, except that JPEG keeps the existing `optimize_coding: true` default.
+17. In animated WebP mode copy the final image and explicitly set final `page-height`, `n-pages`, input `delay` and input `loop` before encoding. Export with `writeToBuffer('.jpg' | '.png' | '.webp', options)`; JPEG/WebP use `Q` because that is how the wasm-vips API exposes quality. Optional encoder controls map to `optimize_coding`, `compression`, `filter` and `effort` only when explicitly supplied, except that JPEG keeps the existing `optimize_coding: true` default.
 18. Strip privacy metadata from all output formats. JPEG uses `keep: 0`; PNG/WebP use `keep: 8` so EXIF/XMP/IPTC/other metadata are removed while the ICC profile required for correct color is preserved.
 19. Explicitly release intermediate images with `delete()` in reverse order.
 

@@ -25,14 +25,15 @@ The screenshot shows the included demo using `e2e/fixtures/exif6-1200x800.jpg`: 
 1. Reads JPEG, PNG and WebP metadata.
 2. Automatically applies EXIF orientation and can rotate explicitly by 90, 180 or 270 degrees.
 3. Resizes with proportional `inside`, `outside`, crop-to-cover `cover`, canvas `contain` or independent-axis `fill`, optionally avoiding enlargement.
-4. Exports as JPEG, PNG or WebP.
-5. Returns bytes or `Blob`, with real dimensions.
-6. Detects input types by magic bytes rather than declared MIME type.
-7. Enforces a configurable input pixel limit, 40 MP by default.
-8. Strips privacy metadata from output while preserving ICC when needed for correct color.
-9. Processes in a bounded Web Worker pool with per-operation timeout and idle recycling.
+4. Preserves animated WebP frames, timing and loop metadata when exporting WebP.
+5. Exports as JPEG, PNG or WebP.
+6. Returns bytes or `Blob`, with logical frame dimensions for animated output.
+7. Detects input types by magic bytes rather than declared MIME type.
+8. Enforces a configurable input pixel limit, 40 MP by default.
+9. Strips privacy metadata from output while preserving ICC when needed for correct color.
+10. Processes in a bounded Web Worker pool with per-operation timeout and idle recycling.
 
-`metadata()` reads format, dimensions, page count and animation state without necessarily validating the complete container or decoding every pixel. Processing uses the first frame of an animated image by default; `pages` and `isAnimated` let the application decide how to handle that input. Use `validate()` when an application needs an explicit full-decode check before continuing; it is optional because normal processing already reports decode errors and lazy loading is faster.
+`metadata()` reads format, logical frame dimensions, page count and animation state without necessarily validating the complete container or decoding every pixel. Animated WebP input exported as WebP preserves all frames by default; `animated: false` explicitly keeps only the first frame. Use `validate()` when an application needs an explicit full-decode check before continuing; it is optional because normal processing already reports decode errors and lazy loading is faster.
 
 ## Technologies
 
@@ -158,6 +159,21 @@ await preheat({ holdMs: 30_000 });
 
 Calling it during idle page time can move engine startup cost away from the first image. Retaining a warm worker has a memory cost, so Gin does not do this automatically at import time.
 
+## Animated WebP
+
+Animation preservation is controlled by the `animated` constructor or `processImage()` option and defaults to `true`:
+
+```ts
+const animatedOutput = await gin(file).resize({ width: 320 }).webp().toBuffer();
+const firstFrameOnly = await gin(file, { animated: false }).webp().toBuffer();
+```
+
+When the input is an animated WebP and the output format is WebP, Gin decodes the complete image as libvips' vertical frame strip, applies resize/crop/canvas/rotation frame-aware logic and writes all frames in their original temporal order. Frame delays and the loop count are preserved. JPEG and PNG outputs remain static first-frame images because those formats do not represent this animation; Gin does not write the vertical strip into those formats.
+
+`metadata()`, `toBuffer()` and `toBlob()` report logical per-frame dimensions, not the total height of libvips' internal vertical strip. This intentionally differs from sharp's animated metadata/output dimension convention. In animated WebP-to-WebP mode, `limitInputPixels` counts `width * frameHeight * pages`; in first-frame mode it counts only the first frame. Memory use also scales with the total strip pixels. `validate()` already decodes all frames.
+
+Right-angle rotations and verified EXIF auto-orientation are applied frame by frame so temporal order is preserved. Sharp rejects multi-page rotation, so animated rotation correctness is verified by dimensions, timing and frame order rather than byte equality with Sharp.
+
 ## Rotation
 
 `rotate()` without an angle applies automatic EXIF orientation. `rotate(90)`, `rotate(180)` and `rotate(270)` rotate clockwise by that angle; other angles are outside this version. One explicit rotation is allowed per pipeline, and it can be combined with the initial automatic EXIF orientation:
@@ -277,6 +293,7 @@ The main thread compiles the WASM module once and shares the compiled module wit
 | JPEG | Available | Read and export tested |
 | PNG | Available | Read, export and transparency tested |
 | WebP | Available | Read and export tested |
+| Animated WebP | Available | frame count/order, delays, loop, logical dimensions and WebP export verified; JPEG/PNG static first frame verified |
 | `metadata()` | Available | format, width, height, pages and isAnimated |
 | cancellation/progress | Available | AbortSignal, image stages and batch completed/total progress |
 | input ownership | Available | copy by default, explicit transfer:true ownership transfer |
@@ -295,6 +312,7 @@ The main thread compiles the WASM module once and shares the compiled module wit
 | `jpeg({ quality, optimizeCoding })` | Available | quality 82 and coding option verified |
 | `png({ compression, filter })` | Available | export, alpha, compression and filters verified |
 | `webp({ quality, effort })` | Available | quality 82 and effort verified |
+| `animated` option | Available | default all-frame WebP export and explicit first-frame mode verified |
 | `toBuffer()` | Available | bytes and dimensions verified |
 | `toBlob()` | Available | demo download verified |
 | `processImage()` | Available | same output as advanced pipeline verified |
