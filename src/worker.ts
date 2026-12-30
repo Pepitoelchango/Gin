@@ -1,0 +1,627 @@
+import Vips from 'gin-engine';
+import type { MetadataResult, OutputFormat, ProgressStage, WorkerFailure, WorkerMessage, WorkerRequest, WorkerResponse } from './messages';
+
+interface VipsImage {
+  readonly width: number;
+  readonly height: number;
+  readonly interpretation: string;
+  autorot(): VipsImage;
+  iccTransform(outputProfile: string, options?: { embedded?: boolean; intent?: string }): VipsImage;
+  resize(scale: number, options?: { vscale?: number; kernel?: string }): VipsImage;
+  writeToBuffer(formatString: string, options?: Record<string, number | boolean>): Uint8Array;
+  writeToMemory(): Uint8Array;
+  stats(): VipsImage;
+  getTypeof(name: string): number;
+  getInt(name: string): number;
+  getBlob(name: string): Uint8Array;
+  delete(): void;
+}
+
+interface VipsEngine {
+  Cache: {
+    max(max?: number): undefined | number;
+  };
+  Stats: {
+    memHighwater(): number;
+  };
+  Image: {
+    newFromBuffer(data: Uint8Array, strOptions?: string, options?: Record<string, number | boolean>): VipsImage;
+    jpegloadBuffer(data: Uint8Array, options?: Record<string, number | boolean>): VipsImage;
+    webploadBuffer(data: Uint8Array, options?: Record<string, number | boolean>): VipsImage;
+  };
+}
+
+interface VipsConfig {
+  dynamicLibraries: string[];
+  mainScriptUrlOrBlob: string;
+  instantiateWasm?: (imports: WebAssembly.Imports, receive: (instance: WebAssembly.Instance, module: WebAssembly.Module) => void) => void;
+}
+
+type VipsFactory = (config: VipsConfig) => Promise<VipsEngine>;
+
+interface WorkerScope {
+  onmessage: ((event: MessageEvent<WorkerRequest>) => void) | null;
+  postMessage(message: WorkerMessage, transfer?: Transferable[]): void;
+}
+
+interface InspectedImage {
+  image: VipsImage;
+  metadata: MetadataResult;
+}
+
+const scope = globalThis as unknown as WorkerScope;
+let enginePromise: Promise<VipsEngine> | null = null;
+let engineMemory: WebAssembly.Memory | null = null;
+
+function findImportedMemory(value: unknown, seen = new Set<object>()): WebAssembly.Memory | null {
+  if (value instanceof WebAssembly.Memory) {
+    return value;
+  }
+  if (value !== null && typeof value === 'object' && !seen.has(value)) {
+    seen.add(value);
+    for (const nested of Object.values(value)) {
+      const found = findImportedMemory(nested, seen);
+      if (found !== null) {
+        return found;
+      }
+    }
+  }
+  return null;
+}
+
+async function loadEngine(wasmModule: WebAssembly.Module | null): Promise<VipsEngine> {
+  if (enginePromise === null) {
+    const createVips = Vips as unknown as VipsFactory;
+    let promise!: Promise<VipsEngine>;
+    promise = (async () => {
+      try {
+        const config: VipsConfig = {
+          dynamicLibraries: [],
+          mainScriptUrlOrBlob: globalThis.location.href
+        };
+        if (wasmModule !== null) {
+          config.instantiateWasm = (imports, receive) => {
+            engineMemory = findImportedMemory(imports);
+            void WebAssembly.instantiate(wasmModule, imports).then((instance) => {
+              receive(instance, wasmModule);
+            });
+          };
+        }
+        const engine = await createVips(config);
+        engine.Cache.max(0);
+        return engine;
+      } catch (error) {
+        if (enginePromise === promise) {
+          enginePromise = null;
+        }
+        throw error;
+      }
+    })();
+    enginePromise = promise;
+  }
+  return enginePromise;
+}
+
+function reportWorkerProgress(id: number, stage: ProgressStage): void {
+  scope.postMessage({ id, kind: 'progress', stage });
+}
+
+function detectFormat(bytes: Uint8Array): OutputFormat | null {
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'jpeg';
+  }
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return 'png';
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return 'webp';
+  }
+  return null;
+}
+
+function formatSuffix(format: OutputFormat): string {
+  return format === 'jpeg' ? '.jpg' : `.${format}`;
+}
+
+const XYZ_TOLERANCE = 0.0002;
+const TRC_TOLERANCE = 0.0002;
+const SRGB_XYZ: Record<string, number[]> = {
+  wtpt: [0.964202880859375, 1, 0.8249053955078125],
+  rXYZ: [0.43603515625, 0.222442626953125, 0.0139007568359375],
+  gXYZ: [0.385101318359375, 0.7169342041015625, 0.097076416015625],
+  bXYZ: [0.14306640625, 0.0606231689453125, 0.71392822265625]
+};
+const SRGB_TRC = [2.4, 0.947867298578199, 0.05213270142180095, 0.07739938080495357, 0.04045];
+
+function ascii(bytes: Uint8Array, offset: number, length: number): string {
+  if (offset < 0 || offset + length > bytes.length) {
+    return '';
+  }
+  let value = '';
+  for (let index = offset; index < offset + length; index += 1) {
+    value += String.fromCharCode(bytes[index] ?? 0);
+  }
+  return value;
+}
+
+function fixedPoint(view: DataView, offset: number): number {
+  return view.getInt32(offset, false) / 65536;
+}
+
+function iccTag(bytes: Uint8Array, view: DataView, signature: string): { offset: number; length: number } | null {
+  if (bytes.length < 132) {
+    return null;
+  }
+  const count = view.getUint32(128, false);
+  if (count > 256 || 132 + count * 12 > bytes.length) {
+    return null;
+  }
+  for (let index = 0; index < count; index += 1) {
+    const entry = 132 + index * 12;
+    if (ascii(bytes, entry, 4) !== signature) {
+      continue;
+    }
+    const offset = view.getUint32(entry + 4, false);
+    const length = view.getUint32(entry + 8, false);
+    if (offset > bytes.length || length > bytes.length - offset) {
+      return null;
+    }
+    return { offset, length };
+  }
+  return null;
+}
+
+function closeValues(values: number[], expected: number[], tolerance: number): boolean {
+  return values.length === expected.length && values.every((value, index) => Math.abs(value - (expected[index] ?? 0)) <= tolerance);
+}
+
+function xyzMatches(bytes: Uint8Array, view: DataView, signature: string, expected: number[]): boolean {
+  const tag = iccTag(bytes, view, signature);
+  if (tag === null || tag.length < 20 || ascii(bytes, tag.offset, 4) !== 'XYZ ') {
+    return false;
+  }
+  return closeValues(
+    [fixedPoint(view, tag.offset + 8), fixedPoint(view, tag.offset + 12), fixedPoint(view, tag.offset + 16)],
+    expected,
+    XYZ_TOLERANCE
+  );
+}
+
+function trcMatches(bytes: Uint8Array, view: DataView, signature: string): boolean {
+  const tag = iccTag(bytes, view, signature);
+  if (tag === null || tag.length < 32 || ascii(bytes, tag.offset, 4) !== 'para') {
+    return false;
+  }
+  if (view.getUint16(tag.offset + 8, false) !== 3) {
+    return false;
+  }
+  const params = Array.from({ length: 5 }, (_, index) => fixedPoint(view, tag.offset + 12 + index * 4));
+  return closeValues(params, SRGB_TRC, TRC_TOLERANCE);
+}
+
+function isSrgbProfile(bytes: Uint8Array): boolean {
+  if (bytes.length < 132) {
+    return false;
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (
+    ascii(bytes, 36, 4) !== 'acsp' ||
+    ascii(bytes, 12, 4) !== 'mntr' ||
+    ascii(bytes, 16, 4) !== 'RGB ' ||
+    ascii(bytes, 20, 4) !== 'XYZ '
+  ) {
+    return false;
+  }
+  return (
+    Object.entries(SRGB_XYZ).every(([signature, expected]) => xyzMatches(bytes, view, signature, expected)) &&
+    ['rTRC', 'gTRC', 'bTRC'].every((signature) => trcMatches(bytes, view, signature))
+  );
+}
+
+function needsIccTransform(image: VipsImage): boolean {
+  if (image.interpretation !== 'srgb') {
+    return true;
+  }
+  if (image.getTypeof('icc-profile-data') === 0) {
+    return false;
+  }
+  return !isSrgbProfile(image.getBlob('icc-profile-data'));
+}
+
+function dispose(images: VipsImage[]): void {
+  for (const image of images.reverse()) {
+    try {
+      image.delete();
+    } catch {
+      // Cleanup must not hide the original error or invalidate output already generated.
+    }
+  }
+}
+
+function errorDetail(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message;
+  }
+  if (typeof error === 'string') {
+    return error;
+  }
+
+  const candidate = (error as { message?: unknown } | null)?.message;
+  if (Array.isArray(candidate)) {
+    const parts = candidate
+      .filter((part): part is string => typeof part === 'string')
+      .flatMap((part) => part.split('\n'))
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0 && part !== 'vips::Error');
+    if (parts.length > 0) {
+      return [...new Set(parts)].join('; ');
+    }
+  }
+  if (typeof candidate === 'string' && candidate.trim().length > 0) {
+    return candidate;
+  }
+  return 'internal WebAssembly exception without a readable message';
+}
+
+function isDecodeProblem(detail: string): boolean {
+  const normalized = detail.toLowerCase();
+  return (
+    normalized.includes('load error') ||
+    normalized.includes('premature end') ||
+    normalized.includes('truncated') ||
+    normalized.includes('unable to read') ||
+    normalized.includes('bad jpeg') ||
+    normalized.includes('corrupt') ||
+    normalized.includes('libpng read error') ||
+    normalized.includes('error in tile')
+  );
+}
+
+function initializationFailureMessage(error: unknown): string {
+  const detail = errorDetail(error);
+  const normalized = detail.toLowerCase();
+  if (
+    normalized.includes('content security') ||
+    normalized.includes('blocked by csp') ||
+    normalized.includes('wasm-unsafe-eval') ||
+    normalized.includes('unsafe-eval')
+  ) {
+    return `The browser blocked WebAssembly through the Content Security Policy. Gin requires script-src to allow 'wasm-unsafe-eval'; 'unsafe-eval' is not needed for JavaScript. Engine detail: ${detail}`;
+  }
+  return `The wasm-vips engine could not be initialized. Detail: ${detail}`;
+}
+
+function operationFailure(id: number, error: unknown): WorkerFailure {
+  const detail = errorDetail(error);
+  if (isDecodeProblem(detail)) {
+    return {
+      id,
+      ok: false,
+      code: 'GIN_DECODE',
+      message: `The image is damaged or could not be decoded. Engine detail: ${detail}`
+    };
+  }
+  return {
+    id,
+    ok: false,
+    code: 'GIN_ENGINE',
+    message: `The engine could not complete the image operation. Engine detail: ${detail}`
+  };
+}
+
+function inspectImage(request: WorkerRequest, engine: VipsEngine): InspectedImage | WorkerFailure {
+  reportWorkerProgress(request.id, 'decoding');
+  const format = detectFormat(request.bytes);
+  if (format === null) {
+    return {
+      id: request.id,
+      ok: false,
+      code: 'GIN_FORMAT',
+      message: 'Unsupported or unrecognized format. Gin V1 supports JPEG, PNG and WebP.'
+    };
+  }
+
+  let image: VipsImage | null = null;
+  try {
+    image = engine.Image.newFromBuffer(request.bytes, '', { fail_on: 2 });
+    const width = image.width;
+    const height = image.height;
+    const pages = image.getTypeof('n-pages') === 0 ? 1 : image.getInt('n-pages');
+
+    if (request.limitInputPixels !== null && width * height > request.limitInputPixels) {
+      image.delete();
+      return {
+        id: request.id,
+        ok: false,
+        code: 'GIN_PIXEL_LIMIT',
+        message: `The image has ${width * height} pixels and exceeds the limit of ${request.limitInputPixels}.`
+      };
+    }
+
+    return {
+      image,
+      metadata: {
+        format,
+        width,
+        height,
+        pages,
+        isAnimated: pages > 1
+      }
+    };
+  } catch (error) {
+    if (image !== null) {
+      try {
+        image.delete();
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+    return operationFailure(request.id, error);
+  }
+}
+
+function metadataResponse(request: WorkerRequest, engine: VipsEngine): WorkerResponse {
+  const inspected = inspectImage(request, engine);
+  if ('ok' in inspected) {
+    return inspected;
+  }
+
+  const { image, metadata } = inspected;
+  try {
+    image.delete();
+  } catch {
+    // Best-effort cleanup.
+  }
+  return {
+    id: request.id,
+    ok: true,
+    kind: 'metadata',
+    metadata
+  };
+}
+
+function validateResponse(request: WorkerRequest, engine: VipsEngine): WorkerResponse {
+  const inspected = inspectImage(request, engine);
+  if ('ok' in inspected) {
+    return inspected;
+  }
+
+  const images: VipsImage[] = [inspected.image];
+  try {
+    reportWorkerProgress(request.id, 'processing');
+    let image = inspected.image;
+    const totalValidationPixels = inspected.metadata.width * inspected.metadata.height * inspected.metadata.pages;
+    if (request.limitInputPixels !== null && totalValidationPixels > request.limitInputPixels) {
+      return {
+        id: request.id,
+        ok: false,
+        code: 'GIN_PIXEL_LIMIT',
+        message: `The image has ${totalValidationPixels} pixels across ${inspected.metadata.pages} frame(s) and exceeds the limit of ${request.limitInputPixels}.`
+      };
+    }
+    if (inspected.metadata.pages > 1) {
+      const allFrames = engine.Image.newFromBuffer(request.bytes, '', { fail_on: 2, n: -1 });
+      images[0] = allFrames;
+      try {
+        image.delete();
+      } catch {
+        // Best-effort cleanup.
+      }
+      image = allFrames;
+    }
+    // Rendering image statistics forces the complete decode path without encoding output pixels.
+    const statistics = image.stats();
+    images.push(statistics);
+    statistics.writeToMemory();
+    return {
+      id: request.id,
+      ok: true,
+      kind: 'validate',
+      metadata: inspected.metadata
+    };
+  } catch (error) {
+    return operationFailure(request.id, error);
+  } finally {
+    dispose(images);
+  }
+}
+
+function resizeScale(image: VipsImage, resize: NonNullable<WorkerRequest['pipeline']>['resize'], orientation: number): number {
+  if (resize === undefined) {
+    return 1;
+  }
+  const swapsAxes = orientation >= 5 && orientation <= 8;
+  const resizeWidth = swapsAxes ? image.height : image.width;
+  const resizeHeight = swapsAxes ? image.width : image.height;
+  const scales: number[] = [];
+  if (resize.width !== undefined) {
+    scales.push(resize.width / resizeWidth);
+  }
+  if (resize.height !== undefined) {
+    scales.push(resize.height / resizeHeight);
+  }
+  let scale = Math.min(...scales);
+  if (resize.withoutEnlargement) {
+    scale = Math.min(scale, 1);
+  }
+  return scale;
+}
+
+function preloadForResize(request: WorkerRequest, engine: VipsEngine, image: VipsImage, orientation: number): VipsImage | null {
+  const pipeline = request.pipeline;
+  if (pipeline?.resize === undefined) {
+    return null;
+  }
+  const scale = resizeScale(image, pipeline.resize, orientation);
+  if (scale >= 1) {
+    return null;
+  }
+  const format = detectFormat(request.bytes);
+  if (format === 'jpeg') {
+    const reduction = 1 / scale;
+    const shrink = reduction >= 8 ? 8 : reduction >= 4 ? 4 : reduction >= 2 ? 2 : 1;
+    if (shrink > 1) {
+      return engine.Image.jpegloadBuffer(request.bytes, { shrink, fail_on: 2 });
+    }
+  } else if (format === 'webp') {
+    return engine.Image.webploadBuffer(request.bytes, { scale, fail_on: 2 });
+  }
+  return null;
+}
+
+function processImage(request: WorkerRequest, engine: VipsEngine): WorkerResponse {
+  if (request.pipeline === undefined) {
+    return {
+      id: request.id,
+      ok: false,
+      code: 'GIN_ENGINE',
+      message: 'The processing request did not include an operation pipeline.'
+    };
+  }
+
+  const inspected = inspectImage(request, engine);
+  if ('ok' in inspected) {
+    return inspected;
+  }
+
+  const images: VipsImage[] = [inspected.image];
+  try {
+    reportWorkerProgress(request.id, 'processing');
+    let image = inspected.image;
+    const pipeline = request.pipeline;
+
+    const orientation = pipeline.autorotate && image.getTypeof('orientation') !== 0 ? image.getInt('orientation') : 1;
+
+    const preloaded = preloadForResize(request, engine, image, orientation);
+    if (preloaded !== null) {
+      images[0] = preloaded;
+      try {
+        image.delete();
+      } catch {
+        // Best-effort cleanup.
+      }
+      image = preloaded;
+    }
+
+    if (pipeline.format === 'jpeg' && needsIccTransform(image)) {
+      image = image.iccTransform('srgb', { embedded: true, intent: 'perceptual' });
+      images.push(image);
+    }
+
+    if (pipeline.resize !== undefined) {
+      const scale = resizeScale(image, pipeline.resize, orientation);
+      if (scale !== 1) {
+        image = image.resize(scale, {
+          vscale: scale,
+          ...(pipeline.resize?.kernel === undefined ? {} : { kernel: pipeline.resize.kernel })
+        });
+        images.push(image);
+      }
+    }
+
+    if (pipeline.autorotate) {
+      image = image.autorot();
+      images.push(image);
+    }
+
+    const options: Record<string, number | boolean> = {};
+    if (pipeline.quality !== undefined && pipeline.format !== 'png') {
+      options.Q = pipeline.quality;
+    }
+    if (pipeline.format === 'jpeg') {
+      options.optimize_coding = pipeline.jpegOptimizeCoding ?? true;
+      options.keep = 0;
+    } else {
+      // Strip privacy metadata while preserving the ICC profile needed for correct color.
+      options.keep = 8;
+    }
+    if (pipeline.pngCompression !== undefined) {
+      options.compression = pipeline.pngCompression;
+    }
+    if (pipeline.pngFilter !== undefined) {
+      options.filter = pipeline.pngFilter;
+    }
+    if (pipeline.webpEffort !== undefined) {
+      options.effort = pipeline.webpEffort;
+    }
+    reportWorkerProgress(request.id, 'encoding');
+    const data = image.writeToBuffer(formatSuffix(pipeline.format), options);
+
+    return {
+      id: request.id,
+      ok: true,
+      kind: 'process',
+      data,
+      width: image.width,
+      height: image.height,
+      format: pipeline.format
+    };
+  } catch (error) {
+    return operationFailure(request.id, error);
+  } finally {
+    dispose(images);
+  }
+}
+
+function attachMemoryReport<T extends WorkerResponse>(response: T, engine: VipsEngine): T {
+  if (engineMemory !== null) {
+    response.heapBytes = engineMemory.buffer.byteLength;
+  }
+  try {
+    response.vipsMemHighwater = engine.Stats.memHighwater();
+  } catch {
+    // Memory statistics are diagnostic only and must never fail an image operation.
+  }
+  return response;
+}
+
+if ((globalThis as unknown as { name?: string }).name !== 'em-pthread') {
+  scope.onmessage = (event: MessageEvent<WorkerRequest>): void => {
+    const request = event.data;
+    void loadEngine(request.wasmModule)
+      .then((engine) => {
+        if (request.kind === 'warm') {
+          return attachMemoryReport({ id: request.id, ok: true, kind: 'warm' } as const, engine);
+        }
+        if (request.kind === 'metadata') {
+          return attachMemoryReport(metadataResponse(request, engine), engine);
+        }
+        return attachMemoryReport(request.kind === 'validate' ? validateResponse(request, engine) : processImage(request, engine), engine);
+      })
+      .then((response) => {
+        if (response.ok && response.kind === 'process') {
+          scope.postMessage(response, [response.data.buffer]);
+        } else {
+          scope.postMessage(response);
+        }
+      })
+      .catch((error: unknown) => {
+        scope.postMessage({
+          id: request.id,
+          ok: false,
+          code: 'GIN_ENGINE',
+          message: initializationFailureMessage(error)
+        });
+      });
+  };
+}

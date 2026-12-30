@@ -1,0 +1,77 @@
+diff --git a/build.sh b/build.sh
+index 93a829c..342df6a 100755
+--- a/build.sh
++++ b/build.sh
+@@ -56,6 +56,11 @@ LIBVIPS_CPP=false
+ # Build bindings, enabled by default but can be disabled if you only need libvips
+ BINDINGS=true
+ 
++# Gin custom build: omit codecs and helpers outside JPEG/PNG/WebP.
++DISABLE_IMAGEQUANT=true
++DISABLE_CGIF=true
++DISABLE_TIFF=true
++
+ # Parse arguments
+ while [ $# -gt 0 ]; do
+   case $1 in
+@@ -167,7 +172,7 @@ VERSION_EMSCRIPTEN="$(emcc -dumpversion)"
+ ( printf "{\n"; \
+   [ -n "$DISABLE_AVIF" ] || printf "  \"aom\": \"${VERSION_AOM}\",\n"; \
+   [ -n "$DISABLE_JXL" ] || printf "  \"brotli\": \"${VERSION_BROTLI}\",\n"; \
+-  printf "  \"cgif\": \"${VERSION_CGIF}\",\n"; \
++  [ -n "$DISABLE_CGIF" ] || printf "  \"cgif\": \"${VERSION_CGIF}\",\n"; \
+   printf "  \"emscripten\": \"${VERSION_EMSCRIPTEN}\",\n"; \
+   printf "  \"exif\": \"${VERSION_EXIF}\",\n"; \
+   printf "  \"expat\": \"${VERSION_EXPAT}\",\n"; \
+@@ -175,13 +180,13 @@ VERSION_EMSCRIPTEN="$(emcc -dumpversion)"
+   printf "  \"glib\": \"${VERSION_GLIB}\",\n"; \
+   [ -n "$DISABLE_AVIF" ] || printf "  \"heif\": \"${VERSION_HEIF}\",\n"; \
+   printf "  \"highway\": \"${VERSION_HWY}\",\n"; \
+-  printf "  \"imagequant\": \"${VERSION_IMAGEQUANT}\",\n"; \
++  [ -n "$DISABLE_IMAGEQUANT" ] || printf "  \"imagequant\": \"${VERSION_IMAGEQUANT}\",\n"; \
+   [ -n "$DISABLE_JXL" ] || printf "  \"jxl\": \"${VERSION_JXL}\",\n"; \
+   printf "  \"lcms\": \"${VERSION_LCMS2}\",\n"; \
+   printf "  \"mozjpeg\": \"${VERSION_MOZJPEG}\",\n"; \
+   printf "  \"png\": \"${VERSION_PNG}\",\n"; \
+   [ -n "$DISABLE_SVG" ] || printf "  \"resvg\": \"${VERSION_RESVG}\",\n"; \
+-  printf "  \"tiff\": \"${VERSION_TIFF}\",\n"; \
++  [ -n "$DISABLE_TIFF" ] || printf "  \"tiff\": \"${VERSION_TIFF}\",\n"; \
+   [ -n "$DISABLE_UHDR" ] || printf "  \"uhdr\": \"${VERSION_UHDR}\",\n"; \
+   printf "  \"vips\": \"${VERSION_VIPS}\",\n"; \
+   printf "  \"webp\": \"${VERSION_WEBP}\",\n"; \
+@@ -370,7 +375,7 @@ node --version
+   make install dist_man_MANS=
+ )
+ 
+-[ -f "$TARGET/lib/pkgconfig/imagequant.pc" ] || (
++[ -f "$TARGET/lib/pkgconfig/imagequant.pc" ] || [ -n "$DISABLE_IMAGEQUANT" ] || (
+   stage "Compiling imagequant"
+   mkdir $DEPS/imagequant
+   curl -Ls https://github.com/lovell/libimagequant/archive/refs/tags/v$VERSION_IMAGEQUANT.tar.gz | tar xzC $DEPS/imagequant --strip-components=1
+@@ -380,7 +385,7 @@ node --version
+   meson install -C _build --tag devel
+ )
+ 
+-[ -f "$TARGET/lib/pkgconfig/cgif.pc" ] || (
++[ -f "$TARGET/lib/pkgconfig/cgif.pc" ] || [ -n "$DISABLE_CGIF" ] || (
+   stage "Compiling cgif"
+   mkdir $DEPS/cgif
+   curl -Ls https://github.com/dloebl/cgif/archive/refs/tags/v$VERSION_CGIF.tar.gz | tar xzC $DEPS/cgif --strip-components=1
+@@ -411,7 +416,7 @@ node --version
+   make -C _build install
+ )
+ 
+-[ -f "$TARGET/lib/pkgconfig/libtiff-4.pc" ] || (
++[ -f "$TARGET/lib/pkgconfig/libtiff-4.pc" ] || [ -n "$DISABLE_TIFF" ] || (
+   stage "Compiling tiff"
+   mkdir $DEPS/tiff
+   curl -Ls https://gitlab.com/libtiff/libtiff/-/archive/v$VERSION_TIFF/libtiff-v$VERSION_TIFF.tar.gz | tar xzC $DEPS/tiff --strip-components=1
+@@ -491,6 +496,8 @@ node --version
+     -Dmatio=disabled -Dnifti=disabled -Dopenexr=disabled -Dopenjpeg=disabled -Dopenslide=disabled \
+     -Dpangocairo=disabled -Dpdfium=disabled -Dpoppler=disabled -Draw=disabled \
+     ${DISABLE_SVG:+-Dresvg=disabled} -Drsvg=disabled ${DISABLE_UHDR:+-Duhdr=disabled} \
++    -Dimagequant=disabled -Dquantizr=disabled -Dcgif=disabled -Dtiff=disabled \
++    -Dnsgif=false -Dppm=false -Dqoi=false -Danalyze=false -Dradiance=false \
+     -Dc_args="$CFLAGS -O3" -Dcpp_args="$CXXFLAGS -O3"
+   meson install -C _build --tag runtime,devel
+   # Emscripten requires linking to side modules to find the necessary symbols to export

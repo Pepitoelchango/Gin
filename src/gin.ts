@@ -1,0 +1,961 @@
+import engineWasmUrl from '../engine/vips.wasm?url';
+import { GinError } from './errors';
+import type {
+  MetadataResult,
+  OutputFormat,
+  PipelineRequest,
+  ProgressStage,
+  ResizeRequest,
+  WorkerFailure,
+  WorkerMessage,
+  WorkerProcessSuccess,
+  WorkerRequest,
+  WorkerSuccess
+} from './messages';
+import workerEntryUrl from './worker.ts?worker&url';
+
+export type { MetadataResult, OutputFormat } from './messages';
+
+export type GinInput = File | Blob | ArrayBuffer | Uint8Array;
+
+export interface PreheatOptions {
+  /** How long an idle preheated worker may remain available before normal recycling. */
+  holdMs?: number;
+  timeoutMs?: number;
+}
+
+export interface GinProgress {
+  stage: ProgressStage;
+}
+
+export interface GinOptions {
+  /** Legacy alias for limitInputPixels. */
+  maxPixels?: number;
+  limitInputPixels?: number | false;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  onProgress?: (progress: GinProgress) => void;
+  transfer?: boolean;
+}
+
+export interface ResizeOptions {
+  width?: number;
+  height?: number;
+  fit?: 'inside';
+  withoutEnlargement?: boolean;
+  kernel?: 'lanczos3' | 'lanczos2' | 'mks2013' | 'mks2021';
+}
+
+export interface FormatOptions {
+  quality?: number;
+}
+
+export interface JpegOptions extends FormatOptions {
+  optimizeCoding?: boolean;
+}
+
+export type PngFilter = 'none' | 'sub' | 'up' | 'avg' | 'paeth' | 'all';
+
+export interface PngOptions {
+  compression?: number;
+  filter?: PngFilter;
+}
+
+export interface WebpOptions extends FormatOptions {
+  effort?: number;
+}
+
+export interface BufferResult {
+  data: Uint8Array;
+  width: number;
+  height: number;
+  format: OutputFormat;
+}
+
+export interface BlobResult {
+  data: Blob;
+  width: number;
+  height: number;
+  format: OutputFormat;
+}
+
+export interface ProcessImageOptions {
+  width?: number;
+  height?: number;
+  withoutEnlargement?: boolean;
+  format?: OutputFormat;
+  quality?: number;
+  limitInputPixels?: number | false;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  onProgress?: (progress: GinProgress) => void;
+  transfer?: boolean;
+}
+
+export interface BatchProgress {
+  completed: number;
+  total: number;
+  index: number;
+}
+
+export interface ProcessBatchOptions extends ProcessImageOptions {
+  onBatchProgress?: (progress: BatchProgress) => void;
+}
+
+const DEFAULT_LIMIT_INPUT_PIXELS = 40_000_000;
+const DEFAULT_TIMEOUT_MS = 10_000;
+const mimeTypes: Record<OutputFormat, string> = {
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp'
+};
+
+interface PendingJob {
+  request: WorkerRequest;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  onProgress?: (progress: GinProgress) => void;
+  resolve: (response: WorkerSuccess) => void;
+  reject: (error: GinError) => void;
+}
+
+interface ActiveJob {
+  job: PendingJob;
+  timer: ReturnType<typeof globalThis.setTimeout>;
+}
+
+interface PoolWorker {
+  worker: Worker;
+  busy: boolean;
+  initializing: boolean;
+  retiring: boolean;
+  current: ActiveJob | null;
+  moduleSent: boolean;
+  jobsCompleted: number;
+  heapBytes: number;
+  vipsMemHighwater: number;
+  replacementPromise?: Promise<void>;
+}
+
+const LOGICAL_HEAP_RECYCLE_BYTES = 256 * 1024 * 1024;
+const DESKTOP_VIPS_HIGHWATER_RECYCLE_BYTES = 256 * 1024 * 1024;
+const CONSTRAINED_VIPS_HIGHWATER_RECYCLE_BYTES = 128 * 1024 * 1024;
+const DESKTOP_JOB_RECYCLE_LIMIT = 60;
+const CONSTRAINED_JOB_RECYCLE_LIMIT = 30;
+const DESKTOP_WORKER_IDLE_MS = 15_000;
+const CONSTRAINED_WORKER_IDLE_MS = 10_000;
+const workerPool: PoolWorker[] = [];
+const pendingJobs: PendingJob[] = [];
+const recycleQueue: PoolWorker[] = [];
+let workerInstance = 0;
+let nextId = 1;
+let idleTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
+let engineModulePromise: Promise<WebAssembly.Module> | null = null;
+let preheatedUntil = 0;
+let recycleInProgress = false;
+let warmReplacementQueue: Promise<void> = Promise.resolve();
+
+function assertBrowserSupport(): void {
+  if (typeof SharedArrayBuffer === 'undefined' || globalThis.crossOriginIsolated !== true) {
+    throw new GinError(
+      'GIN_NO_CROSS_ORIGIN_ISOLATED',
+      'Gin requires a cross-origin-isolated page: Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp.'
+    );
+  }
+}
+
+function poolLimit(): number {
+  const navigatorInfo = globalThis.navigator as Navigator & { deviceMemory?: number };
+  const cores = Math.max(1, navigatorInfo.hardwareConcurrency || 2);
+  const memory = navigatorInfo.deviceMemory;
+  if (cores <= 2 || (memory !== undefined && memory <= 2)) {
+    return 1;
+  }
+  if (cores <= 4 || (memory !== undefined && memory <= 4)) {
+    return Math.min(2, cores);
+  }
+  return Math.min(4, cores);
+}
+
+function isConstrainedDevice(): boolean {
+  const navigatorInfo = globalThis.navigator as Navigator & { deviceMemory?: number };
+  const userAgent = navigatorInfo.userAgent;
+  const appleMobile = /iPhone|iPad|iPod/.test(userAgent);
+  const safariWithoutChrome = /Safari/.test(userAgent) && !/Chrome|Chromium|CriOS|Edg|Android|Firefox|FxiOS/.test(userAgent);
+  return appleMobile || safariWithoutChrome || (navigatorInfo.deviceMemory !== undefined && navigatorInfo.deviceMemory <= 4);
+}
+
+function vipsHighwaterRecycleLimit(): number {
+  return isConstrainedDevice() ? CONSTRAINED_VIPS_HIGHWATER_RECYCLE_BYTES : DESKTOP_VIPS_HIGHWATER_RECYCLE_BYTES;
+}
+
+function jobRecycleLimit(): number {
+  return isConstrainedDevice() ? CONSTRAINED_JOB_RECYCLE_LIMIT : DESKTOP_JOB_RECYCLE_LIMIT;
+}
+
+function workerIdleMs(): number {
+  return isConstrainedDevice() ? CONSTRAINED_WORKER_IDLE_MS : DESKTOP_WORKER_IDLE_MS;
+}
+
+function workerFailureToError(failure: WorkerFailure): GinError {
+  return new GinError(failure.code, failure.message);
+}
+
+function removePoolWorker(slot: PoolWorker): void {
+  const index = workerPool.indexOf(slot);
+  if (index !== -1) {
+    workerPool.splice(index, 1);
+  }
+  slot.worker.terminate();
+}
+
+function finishJob(slot: PoolWorker, callback: () => void, recycle = false): void {
+  const active = slot.current;
+  if (active === null) {
+    return;
+  }
+  globalThis.clearTimeout(active.timer);
+  slot.current = null;
+  slot.busy = false;
+  callback();
+  if (recycle) {
+    requestWorkerRecycle(slot);
+  }
+  dispatchJobs();
+}
+
+function failAndRemoveWorker(slot: PoolWorker, error: GinError): void {
+  const active = slot.current;
+  if (active !== null) {
+    globalThis.clearTimeout(active.timer);
+    slot.current = null;
+    slot.busy = false;
+  }
+  removePoolWorker(slot);
+  active?.job.reject(error);
+  dispatchJobs();
+}
+
+function updateWorkerHealth(slot: PoolWorker, jobKind: WorkerRequest['kind'], response: WorkerSuccess | WorkerFailure): boolean {
+  if (jobKind !== 'warm') {
+    slot.jobsCompleted += 1;
+  }
+  if (response.heapBytes !== undefined) {
+    slot.heapBytes = Math.max(slot.heapBytes, response.heapBytes);
+  }
+  if (response.vipsMemHighwater !== undefined) {
+    slot.vipsMemHighwater = Math.max(slot.vipsMemHighwater, response.vipsMemHighwater);
+  }
+  return (
+    jobKind !== 'warm' &&
+    (slot.heapBytes > LOGICAL_HEAP_RECYCLE_BYTES ||
+      slot.vipsMemHighwater >= vipsHighwaterRecycleLimit() ||
+      slot.jobsCompleted >= jobRecycleLimit())
+  );
+}
+
+function handleWorkerMessage(slot: PoolWorker, event: MessageEvent<WorkerMessage>): void {
+  const active = slot.current;
+  const response = event.data;
+  if (active === null || response.id !== active.job.request.id) {
+    return;
+  }
+  if ('kind' in response && response.kind === 'progress') {
+    reportProgress(active.job, response.stage);
+    return;
+  }
+  const recycle = updateWorkerHealth(slot, active.job.request.kind, response);
+  if (response.ok) {
+    finishJob(slot, () => active.job.resolve(response), recycle);
+  } else {
+    finishJob(slot, () => active.job.reject(workerFailureToError(response)), recycle);
+  }
+}
+
+function handleWorkerError(slot: PoolWorker, event: ErrorEvent): void {
+  const detail = typeof event.message === 'string' && event.message.trim().length > 0 ? event.message : 'browser error without a message';
+  failAndRemoveWorker(slot, new GinError('GIN_ENGINE', `The Gin worker failed: ${detail}`));
+}
+
+function createPoolWorker(): PoolWorker {
+  workerInstance += 1;
+  const workerUrl = new URL(workerEntryUrl, globalThis.location.href);
+  // WebKit blocks exact reuse of a terminated Worker URL under COEP.
+  workerUrl.searchParams.set('gin-instance', String(workerInstance));
+  const worker = new Worker(workerUrl, { type: 'module' });
+  const slot: PoolWorker = {
+    worker,
+    busy: false,
+    initializing: false,
+    retiring: false,
+    current: null,
+    moduleSent: false,
+    jobsCompleted: 0,
+    heapBytes: 0,
+    vipsMemHighwater: 0
+  };
+  worker.addEventListener('message', (event: MessageEvent<WorkerMessage>) => handleWorkerMessage(slot, event));
+  worker.addEventListener('error', (event: ErrorEvent) => handleWorkerError(slot, event));
+  workerPool.push(slot);
+  return slot;
+}
+
+function startJob(slot: PoolWorker, job: PendingJob): void {
+  slot.busy = true;
+  if (
+    job.request.kind !== 'warm' &&
+    !terminateFirstRecycling() &&
+    !slot.retiring &&
+    slot.replacementPromise === undefined &&
+    slot.jobsCompleted + 1 >= jobRecycleLimit()
+  ) {
+    slot.replacementPromise = createWarmReplacement();
+  }
+  const timer = globalThis.setTimeout(() => {
+    failAndRemoveWorker(
+      slot,
+      new GinError('GIN_TIMEOUT', `The operation exceeded the maximum time of ${job.timeoutMs} ms; the worker was terminated.`)
+    );
+  }, job.timeoutMs);
+  slot.current = { job, timer };
+  try {
+    if (slot.moduleSent) {
+      job.request.wasmModule = null;
+    }
+    slot.worker.postMessage(job.request, [job.request.bytes.buffer]);
+    slot.moduleSent = true;
+  } catch {
+    failAndRemoveWorker(slot, new GinError('GIN_ENGINE', 'The operation could not be sent to the Gin worker.'));
+  }
+}
+
+function workerIsIdle(slot: PoolWorker): boolean {
+  return !slot.busy && !slot.initializing && !slot.retiring;
+}
+
+async function startWarmReplacement(): Promise<void> {
+  const slot = createPoolWorker();
+  slot.initializing = true;
+  try {
+    const wasmModule = await compileEngineModule().catch(() => null);
+    const request: WorkerRequest = {
+      id: nextId,
+      kind: 'warm',
+      bytes: new Uint8Array(0),
+      wasmModule,
+      limitInputPixels: null
+    };
+    nextId += 1;
+    await new Promise<void>((resolve, reject) => {
+      const job: PendingJob = {
+        request,
+        timeoutMs: DEFAULT_TIMEOUT_MS,
+        resolve: () => resolve(),
+        reject
+      };
+      startJob(slot, job);
+    });
+  } catch {
+    removePoolWorker(slot);
+  } finally {
+    slot.initializing = false;
+    dispatchJobs();
+  }
+}
+
+function createWarmReplacement(): Promise<void> {
+  const replacement = warmReplacementQueue.then(() => startWarmReplacement());
+  warmReplacementQueue = replacement.catch(() => {});
+  return replacement;
+}
+
+function terminateFirstRecycling(): boolean {
+  return isConstrainedDevice();
+}
+
+async function recycleWorker(slot: PoolWorker): Promise<void> {
+  if (!workerPool.includes(slot)) {
+    return;
+  }
+  if (terminateFirstRecycling()) {
+    removePoolWorker(slot);
+    // Give the browser one macrotask to detach pthreads and the shared heap before replacing it.
+    await new Promise<void>((resolve) => globalThis.setTimeout(resolve, 0));
+    await createWarmReplacement();
+    return;
+  }
+  const replacement = slot.replacementPromise ?? createWarmReplacement();
+  removePoolWorker(slot);
+  await replacement;
+}
+
+async function processRecycleQueue(): Promise<void> {
+  if (recycleInProgress) {
+    return;
+  }
+  const slot = recycleQueue.shift();
+  if (slot === undefined) {
+    return;
+  }
+  recycleInProgress = true;
+  try {
+    await recycleWorker(slot);
+  } finally {
+    recycleInProgress = false;
+    dispatchJobs();
+    void processRecycleQueue();
+  }
+}
+
+function requestWorkerRecycle(slot: PoolWorker): void {
+  if (!workerPool.includes(slot) || slot.retiring) {
+    return;
+  }
+  slot.retiring = true;
+  recycleQueue.push(slot);
+  void processRecycleQueue();
+}
+
+function terminateIdleWorkers(): void {
+  idleTimer = undefined;
+  if (pendingJobs.length > 0 || workerPool.some((slot) => slot.busy)) {
+    return;
+  }
+  const remainingPreheatedMs = preheatedUntil - Date.now();
+  const explicitPreheatHold = remainingPreheatedMs > 0;
+  if (!explicitPreheatHold) {
+    preheatedUntil = 0;
+  }
+  const retainOneCleanWorker = !isConstrainedDevice() || explicitPreheatHold;
+  let keptCleanWorker = false;
+  for (const slot of [...workerPool]) {
+    if (slot.retiring) {
+      continue;
+    }
+    const dirty = slot.jobsCompleted > 0;
+    if (dirty || !retainOneCleanWorker || keptCleanWorker) {
+      removePoolWorker(slot);
+    } else {
+      keptCleanWorker = true;
+    }
+  }
+  if (explicitPreheatHold) {
+    idleTimer = globalThis.setTimeout(terminateIdleWorkers, remainingPreheatedMs);
+  }
+}
+
+function scheduleIdleTermination(): void {
+  if (idleTimer !== undefined || pendingJobs.length > 0 || workerPool.some((slot) => slot.busy)) {
+    return;
+  }
+  idleTimer = globalThis.setTimeout(terminateIdleWorkers, workerIdleMs());
+}
+
+function dispatchJobs(): void {
+  while (pendingJobs.length > 0) {
+    let slot = workerPool.find(workerIsIdle);
+    if (slot === undefined && workerPool.length + (recycleInProgress ? 1 : 0) < poolLimit()) {
+      slot = createPoolWorker();
+    }
+    if (slot === undefined) {
+      break;
+    }
+    const job = pendingJobs.shift();
+    if (job === undefined) {
+      break;
+    }
+    startJob(slot, job);
+  }
+  scheduleIdleTermination();
+}
+
+function compileEngineModule(): Promise<WebAssembly.Module> {
+  if (engineModulePromise === null) {
+    let promise!: Promise<WebAssembly.Module>;
+    promise = (async () => {
+      try {
+        const response = await fetch(new URL(engineWasmUrl, globalThis.location.href));
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        const contentType = response.headers.get('content-type') ?? '';
+        if (typeof WebAssembly.compileStreaming === 'function' && contentType.toLowerCase().includes('application/wasm')) {
+          return await WebAssembly.compileStreaming(response);
+        }
+        return await WebAssembly.compile(await response.arrayBuffer());
+      } catch (error) {
+        if (engineModulePromise === promise) {
+          engineModulePromise = null;
+        }
+        throw error;
+      }
+    })();
+    engineModulePromise = promise;
+  }
+  return engineModulePromise;
+}
+
+function cancellationError(): GinError {
+  return new GinError('GIN_CANCELLED', 'The operation was canceled.');
+}
+
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted === true) {
+    throw cancellationError();
+  }
+}
+
+function reportProgress(job: PendingJob, stage: ProgressStage): void {
+  try {
+    job.onProgress?.({ stage });
+  } catch {
+    // User progress callbacks must not break image processing.
+  }
+}
+
+async function executeInWorker(
+  request: WorkerRequest,
+  timeoutMs: number,
+  signal?: AbortSignal,
+  onProgress?: (progress: GinProgress) => void
+): Promise<WorkerSuccess> {
+  throwIfAborted(signal);
+  request.wasmModule = await compileEngineModule().catch(() => null);
+  throwIfAborted(signal);
+  return new Promise<WorkerSuccess>((resolve, reject) => {
+    if (idleTimer !== undefined) {
+      globalThis.clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+    const job: PendingJob = { request, timeoutMs, resolve, reject };
+    if (signal !== undefined) {
+      job.signal = signal;
+    }
+    if (onProgress !== undefined) {
+      job.onProgress = onProgress;
+    }
+    const cleanup = (): void => {
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const originalResolve = resolve;
+    const originalReject = reject;
+    job.resolve = (response: WorkerSuccess): void => {
+      cleanup();
+      originalResolve(response);
+    };
+    job.reject = (error: GinError): void => {
+      cleanup();
+      originalReject(error);
+    };
+    const onAbort = (): void => {
+      const pendingIndex = pendingJobs.indexOf(job);
+      if (pendingIndex !== -1) {
+        pendingJobs.splice(pendingIndex, 1);
+        job.reject(cancellationError());
+        dispatchJobs();
+        return;
+      }
+      const slot = workerPool.find((candidate) => candidate.current?.job === job);
+      if (slot !== undefined) {
+        failAndRemoveWorker(slot, cancellationError());
+      }
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    pendingJobs.push(job);
+    reportProgress(job, 'queued');
+    dispatchJobs();
+  });
+}
+
+export async function preheat(options: PreheatOptions = {}): Promise<void> {
+  assertBrowserSupport();
+  validNonNegativeInteger(options.holdMs, 'holdMs');
+  validNonNegativeInteger(options.timeoutMs, 'timeoutMs');
+  const request: WorkerRequest = {
+    id: nextId,
+    kind: 'warm',
+    bytes: new Uint8Array(0),
+    wasmModule: null,
+    limitInputPixels: null
+  };
+  nextId += 1;
+  await executeInWorker(request, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  preheatedUntil = Math.max(preheatedUntil, Date.now() + (options.holdMs ?? 30_000));
+}
+
+function isSharedBuffer(buffer: ArrayBufferLike): boolean {
+  return typeof SharedArrayBuffer === 'function' && buffer instanceof SharedArrayBuffer;
+}
+
+async function inputToBytes(input: GinInput, transfer: boolean): Promise<Uint8Array> {
+  if (input instanceof Uint8Array) {
+    const exactOwnedBuffer = input.byteOffset === 0 && input.byteLength === input.buffer.byteLength && !isSharedBuffer(input.buffer);
+    return transfer && exactOwnedBuffer ? input : new Uint8Array(input);
+  }
+  if (input instanceof ArrayBuffer) {
+    return transfer ? new Uint8Array(input) : new Uint8Array(input.slice(0));
+  }
+  if (input instanceof Blob) {
+    return new Uint8Array(await input.arrayBuffer());
+  }
+  throw new GinError('GIN_INPUT_TYPE', 'Unsupported input: use File, Blob, ArrayBuffer or Uint8Array.');
+}
+
+function validPositiveInteger(value: number | undefined, name: string): void {
+  if (value !== undefined && (!Number.isInteger(value) || value < 1)) {
+    throw new GinError('GIN_INPUT_TYPE', `${name} must be a positive integer.`);
+  }
+}
+
+function validNonNegativeInteger(value: number | undefined, name: string): void {
+  if (value !== undefined && (!Number.isInteger(value) || value < 0)) {
+    throw new GinError('GIN_INPUT_TYPE', `${name} must be a non-negative integer.`);
+  }
+}
+
+function normalizeQuality(quality: number | undefined): number | undefined {
+  if (quality === undefined) {
+    return undefined;
+  }
+  if (!Number.isInteger(quality) || quality < 1 || quality > 100) {
+    throw new GinError('GIN_INPUT_TYPE', 'quality must be an integer between 1 and 100.');
+  }
+  return quality;
+}
+
+function normalizeIntegerRange(value: number | undefined, name: string, minimum: number, maximum: number): number | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!Number.isInteger(value) || value < minimum || value > maximum) {
+    throw new GinError('GIN_INPUT_TYPE', `${name} must be an integer between ${minimum} and ${maximum}.`);
+  }
+  return value;
+}
+
+const pngFilterValues: Record<PngFilter, number> = {
+  none: 0x08,
+  sub: 0x10,
+  up: 0x20,
+  avg: 0x40,
+  paeth: 0x80,
+  all: 0xf8
+};
+
+function normalizePngFilter(filter: PngFilter | undefined): number | undefined {
+  if (filter === undefined) {
+    return undefined;
+  }
+  const value = pngFilterValues[filter];
+  if (value === undefined) {
+    throw new GinError('GIN_INPUT_TYPE', 'filter must be one of: none, sub, up, avg, paeth, all.');
+  }
+  return value;
+}
+
+class GinPipeline {
+  private autorotate = false;
+  private resizeRequest: ResizeRequest | undefined;
+  private outputFormat: OutputFormat = 'jpeg';
+  private outputQuality: number | undefined;
+  private jpegOptimizeCoding: boolean | undefined;
+  private pngCompression: number | undefined;
+  private pngFilter: number | undefined;
+  private webpEffort: number | undefined;
+
+  constructor(
+    private readonly input: GinInput,
+    private readonly options: GinOptions = {}
+  ) {
+    if (options.limitInputPixels !== false) {
+      validPositiveInteger(options.limitInputPixels, 'limitInputPixels');
+    }
+    validPositiveInteger(options.maxPixels, 'maxPixels');
+    validNonNegativeInteger(options.timeoutMs, 'timeoutMs');
+    if (options.signal !== undefined && typeof options.signal.aborted !== 'boolean') {
+      throw new GinError('GIN_INPUT_TYPE', 'signal must be an AbortSignal.');
+    }
+    if (options.onProgress !== undefined && typeof options.onProgress !== 'function') {
+      throw new GinError('GIN_INPUT_TYPE', 'onProgress must be a function.');
+    }
+    if (options.transfer !== undefined && typeof options.transfer !== 'boolean') {
+      throw new GinError('GIN_INPUT_TYPE', 'transfer must be a boolean.');
+    }
+  }
+
+  private pixelLimit(): number | null {
+    if (this.options.limitInputPixels !== undefined) {
+      return this.options.limitInputPixels === false ? null : this.options.limitInputPixels;
+    }
+    return this.options.maxPixels ?? DEFAULT_LIMIT_INPUT_PIXELS;
+  }
+
+  rotate(): this {
+    this.autorotate = true;
+    return this;
+  }
+
+  resize(options: ResizeOptions): this {
+    const fit = options.fit ?? 'inside';
+    if (fit !== 'inside') {
+      throw new GinError('GIN_INPUT_TYPE', 'V1 only supports fit: "inside".');
+    }
+    validPositiveInteger(options.width, 'width');
+    validPositiveInteger(options.height, 'height');
+    if (options.width === undefined && options.height === undefined) {
+      throw new GinError('GIN_INPUT_TYPE', 'resize requires width, height or both.');
+    }
+    if (options.kernel !== undefined && !['lanczos3', 'lanczos2', 'mks2013', 'mks2021'].includes(options.kernel)) {
+      throw new GinError('GIN_INPUT_TYPE', 'kernel must be one of: lanczos3, lanczos2, mks2013, mks2021.');
+    }
+
+    const request: ResizeRequest = {
+      fit,
+      withoutEnlargement: options.withoutEnlargement ?? false
+    };
+    if (options.width !== undefined) {
+      request.width = options.width;
+    }
+    if (options.height !== undefined) {
+      request.height = options.height;
+    }
+    if (options.kernel !== undefined) {
+      request.kernel = options.kernel;
+    }
+    this.resizeRequest = request;
+    return this;
+  }
+
+  jpeg(options: JpegOptions = {}): this {
+    if (options.optimizeCoding !== undefined && typeof options.optimizeCoding !== 'boolean') {
+      throw new GinError('GIN_INPUT_TYPE', 'optimizeCoding must be a boolean.');
+    }
+    this.outputFormat = 'jpeg';
+    this.outputQuality = normalizeQuality(options.quality);
+    this.jpegOptimizeCoding = options.optimizeCoding;
+    return this;
+  }
+
+  png(options: PngOptions = {}): this {
+    this.outputFormat = 'png';
+    this.outputQuality = undefined;
+    this.pngCompression = normalizeIntegerRange(options.compression, 'compression', 0, 9);
+    this.pngFilter = normalizePngFilter(options.filter);
+    return this;
+  }
+
+  webp(options: WebpOptions = {}): this {
+    this.outputFormat = 'webp';
+    this.outputQuality = normalizeQuality(options.quality);
+    this.webpEffort = normalizeIntegerRange(options.effort, 'effort', 0, 6);
+    return this;
+  }
+
+  async metadata(): Promise<MetadataResult> {
+    assertBrowserSupport();
+    throwIfAborted(this.options.signal);
+    const bytes = await inputToBytes(this.input, this.options.transfer === true);
+    throwIfAborted(this.options.signal);
+    const request: WorkerRequest = {
+      id: nextId,
+      kind: 'metadata',
+      bytes,
+      wasmModule: null,
+      limitInputPixels: this.pixelLimit()
+    };
+    nextId += 1;
+
+    const response = await executeInWorker(
+      request,
+      this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      this.options.signal,
+      this.options.onProgress
+    );
+    if (response.kind !== 'metadata') {
+      throw new GinError('GIN_ENGINE', 'The worker returned an unexpected response for metadata.');
+    }
+    return response.metadata;
+  }
+
+  async validate(): Promise<MetadataResult> {
+    assertBrowserSupport();
+    throwIfAborted(this.options.signal);
+    const bytes = await inputToBytes(this.input, this.options.transfer === true);
+    throwIfAborted(this.options.signal);
+    const request: WorkerRequest = {
+      id: nextId,
+      kind: 'validate',
+      bytes,
+      wasmModule: null,
+      limitInputPixels: this.pixelLimit()
+    };
+    nextId += 1;
+
+    const response = await executeInWorker(
+      request,
+      this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      this.options.signal,
+      this.options.onProgress
+    );
+    if (response.kind !== 'validate') {
+      throw new GinError('GIN_ENGINE', 'The worker returned an unexpected response for validate.');
+    }
+    return response.metadata;
+  }
+
+  async toBuffer(): Promise<BufferResult> {
+    assertBrowserSupport();
+    throwIfAborted(this.options.signal);
+    const bytes = await inputToBytes(this.input, this.options.transfer === true);
+    throwIfAborted(this.options.signal);
+    const pipeline: PipelineRequest = {
+      autorotate: this.autorotate,
+      format: this.outputFormat
+    };
+    if (this.resizeRequest !== undefined) {
+      pipeline.resize = this.resizeRequest;
+    }
+    if (this.outputQuality !== undefined) {
+      pipeline.quality = this.outputQuality;
+    }
+    if (this.jpegOptimizeCoding !== undefined) {
+      pipeline.jpegOptimizeCoding = this.jpegOptimizeCoding;
+    }
+    if (this.pngCompression !== undefined) {
+      pipeline.pngCompression = this.pngCompression;
+    }
+    if (this.pngFilter !== undefined) {
+      pipeline.pngFilter = this.pngFilter;
+    }
+    if (this.webpEffort !== undefined) {
+      pipeline.webpEffort = this.webpEffort;
+    }
+
+    const request: WorkerRequest = {
+      id: nextId,
+      kind: 'process',
+      bytes,
+      wasmModule: null,
+      limitInputPixels: this.pixelLimit(),
+      pipeline
+    };
+    nextId += 1;
+
+    const response = await executeInWorker(
+      request,
+      this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      this.options.signal,
+      this.options.onProgress
+    );
+    if (response.kind !== 'process') {
+      throw new GinError('GIN_ENGINE', 'The worker returned an unexpected response for process.');
+    }
+    return processResult(response);
+  }
+
+  async toBlob(): Promise<BlobResult> {
+    const result = await this.toBuffer();
+    const bytes = new Uint8Array(result.data);
+    return {
+      data: new Blob([bytes], { type: mimeTypes[result.format] }),
+      width: result.width,
+      height: result.height,
+      format: result.format
+    };
+  }
+}
+
+function processResult(response: WorkerProcessSuccess): BufferResult {
+  return {
+    data: response.data,
+    width: response.width,
+    height: response.height,
+    format: response.format
+  };
+}
+
+export async function processImage(input: GinInput, options: ProcessImageOptions = {}): Promise<BlobResult> {
+  const format = options.format ?? 'jpeg';
+  if (format !== 'jpeg' && format !== 'png' && format !== 'webp') {
+    throw new GinError('GIN_INPUT_TYPE', 'format must be one of: jpeg, png, webp.');
+  }
+  const constructorOptions: GinOptions = {};
+  if (options.limitInputPixels !== undefined) {
+    constructorOptions.limitInputPixels = options.limitInputPixels;
+  }
+  if (options.timeoutMs !== undefined) {
+    constructorOptions.timeoutMs = options.timeoutMs;
+  }
+  if (options.signal !== undefined) {
+    constructorOptions.signal = options.signal;
+  }
+  if (options.onProgress !== undefined) {
+    constructorOptions.onProgress = options.onProgress;
+  }
+  if (options.transfer !== undefined) {
+    constructorOptions.transfer = options.transfer;
+  }
+  const pipeline = gin(input, constructorOptions).rotate();
+  if (options.width !== undefined || options.height !== undefined) {
+    const resizeOptions: ResizeOptions = {
+      fit: 'inside',
+      withoutEnlargement: options.withoutEnlargement ?? true
+    };
+    if (options.width !== undefined) {
+      resizeOptions.width = options.width;
+    }
+    if (options.height !== undefined) {
+      resizeOptions.height = options.height;
+    }
+    pipeline.resize(resizeOptions);
+  }
+  if (format === 'jpeg') {
+    if (options.quality === undefined) {
+      pipeline.jpeg();
+    } else {
+      pipeline.jpeg({ quality: options.quality });
+    }
+  } else if (format === 'png') {
+    pipeline.png();
+  } else if (options.quality === undefined) {
+    pipeline.webp();
+  } else {
+    pipeline.webp({ quality: options.quality });
+  }
+  return pipeline.toBlob();
+}
+
+export async function processBatch(inputs: readonly GinInput[], options: ProcessBatchOptions = {}): Promise<BlobResult[]> {
+  if (!Array.isArray(inputs)) {
+    throw new GinError('GIN_INPUT_TYPE', 'processBatch inputs must be an array.');
+  }
+  if (options.onBatchProgress !== undefined && typeof options.onBatchProgress !== 'function') {
+    throw new GinError('GIN_INPUT_TYPE', 'onBatchProgress must be a function.');
+  }
+  throwIfAborted(options.signal);
+  let completed = 0;
+  const total = inputs.length;
+  const results = new Array<BlobResult>(total);
+  let nextIndex = 0;
+  const laneCount = Math.max(1, Math.min(poolLimit(), total));
+  const runLane = async (): Promise<void> => {
+    while (nextIndex < total) {
+      throwIfAborted(options.signal);
+      const index = nextIndex;
+      nextIndex += 1;
+      results[index] = await processImage(inputs[index], options);
+      completed += 1;
+      try {
+        options.onBatchProgress?.({ completed, total, index });
+      } catch {
+        // User progress callbacks must not break image processing.
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: laneCount }, () => runLane()));
+  return results;
+}
+
+export default function gin(input: GinInput, options: GinOptions = {}): GinPipeline {
+  return new GinPipeline(input, options);
+}

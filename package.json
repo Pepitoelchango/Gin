@@ -1,0 +1,27 @@
+{
+  "name": "gin",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Browser image-processing library inspired by the Sharp API",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "test": "vitest run",
+    "test:e2e": "npx playwright install chromium firefox webkit && npm run build && playwright test",
+    "generate:fixtures": "node scripts/generate-fixtures.mjs",
+    "lint": "biome check .",
+    "lint:fix": "biome check --write ."
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.12",
+    "@playwright/test": "1.66.1",
+    "@types/node": "24.19.5",
+    "sharp": "0.35.6",
+    "ssim.js": "^3.5.0",
+    "typescript": "7.1.2",
+    "vite": "8.4.6",
+    "vitest": "5.1.2"
+  },
+  "license": "Apache-2.0"
+}
