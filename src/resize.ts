@@ -19,7 +19,9 @@ export type CoverPosition =
   | 'south'
   | 'southwest'
   | 'west'
-  | 'northwest';
+  | 'northwest'
+  | 'entropy'
+  | 'attention';
 
 export type ResizePosition = CoverPosition;
 export type ResizeFit = 'inside' | 'cover' | 'contain' | 'fill' | 'outside';
@@ -43,11 +45,13 @@ export const coverPositionValues: Record<CoverPosition, number> = {
   'left bottom': 7,
   southwest: 7,
   'left top': 8,
-  northwest: 8
+  northwest: 8,
+  entropy: 16,
+  attention: 17
 };
 
 const validPositions =
-  'centre, center, top, right top, right, right bottom, bottom, left bottom, left, left top, north, northeast, east, southeast, south, southwest, west, northwest';
+  'centre, center, top, right top, right, right bottom, bottom, left bottom, left, left top, north, northeast, east, southeast, south, southwest, west, northwest, entropy, attention';
 
 export function normalizeCoverPosition(position: string | undefined): number {
   if (position === undefined) {

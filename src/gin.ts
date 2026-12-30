@@ -55,7 +55,7 @@ export interface ResizeOptions {
    * Crop or embed position used with `fit: 'cover'` or `fit: 'contain'`. The default is `centre`; `center` is an exact alias.
    * CSS-like positions (`top`, `right top`, `right`, `right bottom`, `bottom`, `left bottom`,
    * `left`, `left top`) and gravity names (`north` through `northwest`) map to the same positions.
-   * Dynamic `entropy` and `attention` crops are not available in this version.
+   * Dynamic `entropy` and `attention` strategies only affect `fit: 'cover'` cropping.
    */
   position?: ResizePosition;
   /** Canvas colour used with `fit: 'contain'`; CSS colour strings and `{ r, g, b, alpha }` objects are accepted. Alpha is 0-1 and the default is opaque black. */

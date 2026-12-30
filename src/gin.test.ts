@@ -16,8 +16,9 @@ describe('API validation', () => {
     expect(() => gin(input).resize({ width: 100, kernel: 'bad' as never })).toThrow(
       'kernel must be one of: lanczos3, lanczos2, mks2013, mks2021.'
     );
-    expect(() => gin(input).resize({ width: 100, fit: 'cover', position: 'entropy' as never })).toThrow('position must be one of:');
-    expect(() => gin(input).resize({ width: 100, fit: 'cover', position: 'attention' as never })).toThrow('position must be one of:');
+    expect(() => gin(input).resize({ width: 100, fit: 'cover', position: 'entropy' })).not.toThrow();
+    expect(() => gin(input).resize({ width: 100, fit: 'cover', position: 'attention' })).not.toThrow();
+    expect(() => gin(input).resize({ width: 100, fit: 'cover', position: 'bad' as never })).toThrow('position must be one of:');
   });
 
   it('normalizes cover positions and aliases to the sharp numeric enum', () => {
@@ -39,7 +40,9 @@ describe('API validation', () => {
       'left bottom': 7,
       southwest: 7,
       'left top': 8,
-      northwest: 8
+      northwest: 8,
+      entropy: 16,
+      attention: 17
     };
     expect(coverPositionValues).toEqual(expected);
     expect(normalizeCoverPosition(undefined)).toBe(0);

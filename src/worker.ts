@@ -24,6 +24,7 @@ interface VipsImage {
   bandjoin(values: number[]): VipsImage;
   cast(format: string): VipsImage;
   extractArea(left: number, top: number, width: number, height: number): VipsImage;
+  smartcrop(width: number, height: number, options?: { interesting?: number; premultiplied?: boolean }): VipsImage;
   rot90(): VipsImage;
   rot180(): VipsImage;
   rot270(): VipsImage;
@@ -942,13 +943,31 @@ function processImage(request: WorkerRequest, engine: VipsEngine): WorkerRespons
       const inputHeight = animatedMultipage ? pageHeight : image.height;
       const outputWidth = Math.min(inputWidth, pipeline.resize.width ?? inputWidth);
       const outputHeight = Math.min(inputHeight, pipeline.resize.height ?? inputHeight);
+      const dynamicPosition = pipeline.resize.position === 16 || pipeline.resize.position === 17;
+      if (animatedMultipage && dynamicPosition) {
+        return {
+          id: request.id,
+          ok: false,
+          code: 'GIN_INPUT_TYPE',
+          message:
+            'entropy and attention positions are not supported for animated multipage WebP output. Use animated: false or export JPEG/PNG for first-frame smart cropping.'
+        };
+      }
       if (inputWidth !== outputWidth || inputHeight !== outputHeight) {
-        const [left, top] = calculateCropOffsets(inputWidth, inputHeight, outputWidth, outputHeight, pipeline.resize.position);
-        if (animatedMultipage) {
-          image = cropMultipage(engine, image, left, top, outputWidth, outputHeight, nPages, pageHeight, images);
-        } else {
-          image = image.extractArea(left, top, outputWidth, outputHeight);
+        if (dynamicPosition) {
+          image = image.smartcrop(outputWidth, outputHeight, {
+            interesting: pipeline.resize.position === 16 ? 2 : 3,
+            premultiplied: shouldPremultiplyAlpha
+          });
           images.push(image);
+        } else {
+          const [left, top] = calculateCropOffsets(inputWidth, inputHeight, outputWidth, outputHeight, pipeline.resize.position);
+          if (animatedMultipage) {
+            image = cropMultipage(engine, image, left, top, outputWidth, outputHeight, nPages, pageHeight, images);
+          } else {
+            image = image.extractArea(left, top, outputWidth, outputHeight);
+            images.push(image);
+          }
         }
         pageHeight = outputHeight;
       }
