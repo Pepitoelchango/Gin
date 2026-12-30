@@ -1,7 +1,8 @@
 export const compressionConfig = Object.freeze({
   gzip: Object.freeze({ level: 9 }),
   brotli: Object.freeze({ quality: 11 }),
-  imageDecision: 'JPEG, PNG and WebP fixtures are already compressed image formats, so the audit server serves them with identity encoding.'
+  imageDecision:
+    'JPEG, PNG and WebP fixtures are already-coded benchmark inputs rather than runtime library assets, so the audit server serves them with identity encoding.'
 });
 
 const compressibleExtensions = new Set(['.css', '.html', '.js', '.json', '.md', '.svg', '.txt', '.wasm']);
