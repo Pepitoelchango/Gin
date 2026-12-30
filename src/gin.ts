@@ -43,6 +43,15 @@ export interface ResizeOptions {
   height?: number;
   fit?: 'inside';
   withoutEnlargement?: boolean;
+  /**
+   * Resampling kernel for the final resize pass. `lanczos3` is the default and a sharp traditional
+   * kernel but can overshoot around hard edges; `lanczos2` is softer with lower overshoot; `mks2013`
+   * is sharp with slight built-in sharpening; `mks2021` is spectrally flatter but can show Gibbs
+   * ringing at sharp edges. Ringing, sharpening and retained detail can indirectly change compressed
+   * byte size. The kernel is ignored when JPEG/WebP decode-time reduction already produces exactly
+   * the requested dimensions. The documented kernel comparison outputs were byte-identical in
+   * Chromium, Firefox and WebKit.
+   */
   kernel?: 'lanczos3' | 'lanczos2' | 'mks2013' | 'mks2021';
 }
 
