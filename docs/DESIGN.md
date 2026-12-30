@@ -77,7 +77,7 @@ dist/lib/vips/THIRD-PARTY-NOTICES.wasm-vips.md
 
 `@img/colour` is a build-time dependency of the source package but not an external runtime dependency of the artifact: Vite bundles its colour parser into `gin.js`, so consumers do not need a matching `node_modules` installation or ESM/CJS interop for it. The package E2E test checks that the generated entrypoint has no external JavaScript imports besides its emitted assets.
 
-The package is ESM-only and browser-only. `package.json` points `main`, `module`, `types` and the root `exports` entry at the generated files, exposes `./package.json`, restricts packed files to `dist/lib`, `licenses` and `THIRD_PARTY_NOTICES.md` besides automatically included root files, marks `sideEffects: false` and keeps `private: true`. Keeping it private is intentional: publishing and the final public npm name/scope remain owner decisions. `npm run lint:package` runs `publint` plus `attw --pack . --profile esm-only` against the built artifact; both are development-only package lint dependencies.
+The package is ESM-only and browser-only. `package.json` is prepared as `@pepitoelchango/gin` version `0.1.0`, points `main`, `module`, `types` and the root `exports` entry at the generated files, exposes `./package.json`, restricts packed files to `dist/lib`, `licenses` and `THIRD_PARTY_NOTICES.md` besides automatically included root files, marks `sideEffects: false` and declares public scoped access in `publishConfig`. Publication is still pending owner action; the manual bootstrap, staged-publishing trust relationship and release workflow are documented in `docs/RELEASING.md`. `prepack` runs the build so npm packing or a later owner-approved staged release uses fresh artifacts. `npm run lint:package` runs `publint` plus `attw --pack . --profile esm-only` against the built artifact; both are development-only package lint dependencies.
 
 ## Browser isolation requirement
 
@@ -263,7 +263,7 @@ The implementation now uses independent horizontal/vertical scales where sharp r
 
 ## Distribution and license decisions
 
-- Gin is not published on npm. The build prepares a private package artifact, but publication and the final npm name/scope require separate owner permission.
+- Gin is not published on npm yet. The build prepares the scoped `@pepitoelchango/gin` package artifact, while the initial owner bootstrap and staged-release approval remain manual owner actions documented in `docs/RELEASING.md`.
 - Gin's own code uses Apache-2.0 with the generic holder `Gin contributors`, without personal data.
 - `THIRD_PARTY_NOTICES.md` identifies name, version, authors/attribution, license, source and use of wasm-vips, libvips, sharp, `@img/colour`, package lint tools and the libraries bundled in the trimmed engine.
 - `licenses/` preserves legal texts without modification. `npm run build` copies `LICENSE`, `THIRD_PARTY_NOTICES.md` and that directory to the demo `dist`; the Vite plugin generates an HTML index so the demo's "Licenses" link also works under a subpath. The npm package artifact includes those notices at the package root through `files`, while the library output keeps the wasm-vips-generated notices under `dist/lib/vips/`.

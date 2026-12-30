@@ -53,7 +53,7 @@ The screenshot shows the included demo using `e2e/fixtures/exif6-1200x800.jpg`: 
 
 ## Installation and local use
 
-Gin is not yet published on npm. The repository build prepares the npm package artifact, but `package.json` intentionally keeps `private: true`; publishing and choosing the final package name or scope require separate owner permission.
+Gin is prepared for npm as `@pepitoelchango/gin`, but publication is still pending owner action. Do not assume that `npm install @pepitoelchango/gin` works yet. The release process and remaining manual steps are documented in [`docs/RELEASING.md`](docs/RELEASING.md).
 
 The verified way to use the repository today is to clone it and run the demo or tests:
 
@@ -92,7 +92,7 @@ npx playwright install --with-deps chromium firefox webkit
 1. the demo/static application in `dist`, with runtime assets in `dist/assets`;
 2. the ESM-only browser library in `dist/lib`, with `dist/lib/gin.js`, declarations such as `dist/lib/index.d.ts`, and runtime assets in `dist/lib/assets`.
 
-`src/index.ts` is the public package entrypoint. It reexports the default `gin` builder, `preheat`, `processImage`, `processBatch`, `GinError` and the public API types; internal worker messages and normalization helpers are not exported. `package.json` points `main`, `module`, `types` and the root `exports` entry at the generated files while remaining private.
+`src/index.ts` is the public package entrypoint. It reexports the default `gin` builder, `preheat`, `processImage`, `processBatch`, `GinError` and the public API types; internal worker messages and normalization helpers are not exported. `package.json` is prepared as `@pepitoelchango/gin` and points `main`, `module`, `types` and the root `exports` entry at the generated files.
 
 When `dist/lib` is served at `/lib` with its complete directory structure, the browser package can be imported directly:
 
@@ -100,7 +100,7 @@ When `dist/lib` is served at `/lib` with its complete directory structure, the b
 const { processImage } = await import('/lib/gin.js');
 ```
 
-That static-library path is exercised in Playwright and produces bytes identical to sharp in the verified JPEG case. A bundler consumer can use the package root once the owner chooses and publishes a public npm name; no public npm name is claimed here. A Vite 8 consumer prototype copied and rewrote the worker and WASM assets referenced from `gin.js`; other bundlers need equivalent asset/worker handling. Direct static hosting must keep the sibling `assets/` directory next to it.
+That static-library path is exercised in Playwright and produces bytes identical to sharp in the verified JPEG case. A bundler consumer will be able to use the package root after the owner publishes `@pepitoelchango/gin`; publication is pending and not claimed here. A Vite 8 consumer prototype copied and rewrote the worker and WASM assets referenced from `gin.js`; other bundlers need equivalent asset/worker handling. Direct static hosting must keep the sibling `assets/` directory next to it.
 
 The package is browser-only. It requires the same cross-origin isolation headers documented below because wasm-vips uses `SharedArrayBuffer`:
 
@@ -109,7 +109,7 @@ Cross-Origin-Opener-Policy: same-origin
 Cross-Origin-Embedder-Policy: require-corp
 ```
 
-After a build, `npm run lint:package` runs `publint` and `@arethetypeswrong/cli` against the package metadata and declarations. `npm pack --dry-run` shows the files that would be packed; this is a local inspection command, not publication.
+After a build, `npm run lint:package` runs `publint` and `@arethetypeswrong/cli` against the package metadata and declarations. `npm pack --dry-run` shows the files that would be packed; this is a local inspection command, not publication. The manual staged-release workflow and owner bootstrap steps are documented in [`docs/RELEASING.md`](docs/RELEASING.md).
 
 ## Short example
 
@@ -330,7 +330,7 @@ The main thread compiles the WASM module once and shares the compiled module wit
 | SVG | Not available | outside current scope |
 | Animated GIF | Not available | outside current scope |
 | Text, filters and composition | Not available | outside current scope |
-| npm publication | Not available | not part of this version |
+| npm publication | Pending | package prepared as `@pepitoelchango/gin`; owner bootstrap/staged approval still required |
 
 ## Browsers, headers and CSP
 
