@@ -31,13 +31,15 @@ Gin does not copy or adapt Sharp code. Sharp is used only as a development depen
 | mozjpeg | 0826579 | Mozilla and mozjpeg/libjpeg-turbo contributors | zlib, IJG and BSD 3-Clause | https://github.com/mozilla/mozjpeg | In `vips.wasm` |
 | zlib-ng | 2.3.3 | Jean-loup Gailly, Mark Adler and zlib-ng authors | zlib | https://github.com/zlib-ng/zlib-ng | In `vips.wasm` |
 
-## Development dependency
+## Development dependencies
 
 | Component | Version | Authors / attribution | License | Source | Use in Gin |
 |---|---:|---|---|---|---|
 | sharp | 0.35.6 | Lovell Fuller and contributors | Apache-2.0 | https://github.com/lovell/sharp | Development only: Gin-owned fixtures and Node comparison |
 | @biomejs/biome | 2.6.12 | Biome Developers and Contributors | MIT OR Apache-2.0; the MIT option is included here | https://github.com/biomejs/biome | Development only: lint and formatting |
 | ssim.js | 3.5.0 | Oscar Bartra and contributors | MIT | https://github.com/obartra/ssim | Development only: perceptual regression validation |
+| publint | 0.3.25 | Bjorn Lu and publint contributors | MIT | https://github.com/publint/publint | Development only: npm package artifact lint |
+| @arethetypeswrong/cli | 0.18.6 | Andrew Branch, ej-shafran and contributors | MIT | https://github.com/arethetypeswrong/arethetypeswrong.github.io | Development only: package type-resolution lint |
 
 ## Complete license texts
 
@@ -52,6 +54,8 @@ The complete texts read or copied from the indicated versions/sources are in `li
 | sharp Apache-2.0 | `licenses/sharp-Apache-2.0.txt` |
 | Biome MIT | `licenses/biome-MIT.txt` |
 | ssim.js MIT | `licenses/ssimjs-MIT.txt` |
+| publint MIT | `licenses/publint-MIT.txt` |
+| @arethetypeswrong/cli MIT | `licenses/arethetypeswrong-cli-MIT.txt` |
 | aom BSD 2-Clause | `licenses/aom-BSD-2-Clause.txt` |
 | Alliance for Open Media Patent License 1.0 | `licenses/aom-patent-license-1.0.txt` |
 | brotli MIT | `licenses/brotli-MIT.txt` |
@@ -80,7 +84,7 @@ The complete texts read or copied from the indicated versions/sources are in `li
 
 The original licenses of glib, libexif and libvips are LGPLv2.1 or later. For the combination distributed in `vips.wasm`, the "or any later version" option is exercised as LGPLv3 for those components. This is the same licensing choice declared by wasm-vips and is why this repository includes both `licenses/LGPL-3.0.txt` and `licenses/GPL-3.0.txt`, in addition to the upstream LGPLv2.1 texts where applicable.
 
-Gin does not modify libvips or wasm-vips source code. It uses a custom build configuration that omits codecs/helpers outside Gin's supported JPEG/PNG/WebP scope. The executable `vips.wasm` file remains separate from Gin's JavaScript, and Vite emits it as an individual hashed asset, for example `dist/assets/vips-<hash>.wasm`. This keeps the boundary between Gin's own code and the LGPL library visible. The matching generated browser glue is `engine/vips-es6.js`; do not mix it with a WASM file from another build.
+Gin does not modify libvips or wasm-vips source code. It uses a custom build configuration that omits codecs/helpers outside Gin's supported JPEG/PNG/WebP scope. The executable `vips.wasm` file remains separate from Gin's JavaScript, and Vite emits it as an individual hashed asset in each output: `dist/assets/vips-<hash>.wasm` for the demo and `dist/lib/assets/vips-<hash>.wasm` for the packaged browser library. This keeps the boundary between Gin's own code and the LGPL library visible. The matching generated browser glue is `engine/vips-es6.js`; do not mix it with a WASM file from another build.
 
 The exact upstream reference for the distributed build inputs is wasm-vips tag `v0.0.20`, commit `43f66c1e5a2f1dba561bc1aec558cb79ebf0045e`:
 
@@ -100,9 +104,9 @@ To replace the binary with another compatible wasm-vips/libvips build:
 
 1. Build or obtain a matching `vips.wasm` and browser glue pair. The recommended method for Gin's exact configuration is `scripts/build-engine.sh`.
 2. Replace both `engine/vips.wasm` and `engine/vips-es6.js` together.
-3. Run `npm run build`. Vite will emit a new `dist/assets/vips-<hash>.wasm` and a worker bundle using the matching glue.
+3. Run `npm run build`. Vite will emit a new `dist/assets/vips-<hash>.wasm` for the demo, a new `dist/lib/assets/vips-<hash>.wasm` for the library package and worker bundles using the matching glue.
 4. Run `npm test` and `npm run test:e2e` before using it. Keep the license notices and document any version change.
 
-As an emergency alternative in an already generated build, the `dist/assets/vips-<hash>.wasm` asset can be physically replaced while keeping the same name only when the replacement is compatible with the already bundled glue. Rebuilding from `engine/` is the recommended reproducible method.
+As an emergency alternative in an already generated build, the `dist/assets/vips-<hash>.wasm` or `dist/lib/assets/vips-<hash>.wasm` asset can be physically replaced while keeping the same name only when the replacement is compatible with the already bundled glue. Rebuilding from `engine/` is the recommended reproducible method.
 
 If code from a third-party project is copied or adapted in the future, its notices must be preserved and the changes must be marked. At the current stage, no Sharp or other third-party project code was copied into `src/`.

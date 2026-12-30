@@ -1,4 +1,4 @@
-import type { GinErrorCode } from './errors';
+import type { GinErrorCode } from './errors.js';
 
 export type OutputFormat = 'jpeg' | 'png' | 'webp';
 

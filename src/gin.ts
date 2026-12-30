@@ -1,5 +1,5 @@
 import engineWasmUrl from '../engine/vips.wasm?url';
-import { GinError } from './errors';
+import { GinError } from './errors.js';
 import type {
   MetadataResult,
   OutputFormat,
@@ -12,12 +12,12 @@ import type {
   WorkerProcessSuccess,
   WorkerRequest,
   WorkerSuccess
-} from './messages';
-import { type CoverPosition, normalizeCoverPosition } from './resize';
+} from './messages.js';
+import { type CoverPosition, normalizeCoverPosition } from './resize.js';
 import workerEntryUrl from './worker.ts?worker&url';
 
-export type { MetadataResult, OutputFormat, RotationAngle } from './messages';
-export type { CoverPosition } from './resize';
+export type { MetadataResult, OutputFormat, RotationAngle } from './messages.js';
+export type { CoverPosition } from './resize.js';
 
 export type GinInput = File | Blob | ArrayBuffer | Uint8Array;
 

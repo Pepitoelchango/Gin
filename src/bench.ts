@@ -1,5 +1,5 @@
-import gin, { preheat } from './gin';
-import type { OutputFormat } from './messages';
+import gin, { preheat } from './gin.js';
+import type { OutputFormat } from './messages.js';
 
 interface BenchmarkCaseDefinition {
   id: string;

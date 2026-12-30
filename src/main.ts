@@ -1,5 +1,5 @@
 import './style.css';
-import gin from './gin';
+import gin from './gin.js';
 
 const fileInput = document.querySelector<HTMLInputElement>('#file');
 const widthInput = document.querySelector<HTMLInputElement>('#width');

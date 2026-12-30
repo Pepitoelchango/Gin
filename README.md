@@ -47,10 +47,13 @@ The screenshot shows the included demo using `e2e/fixtures/exif6-1200x800.jpg`: 
 | Playwright | Real tests in Chromium, Firefox and WebKit |
 | sharp | Development only: generate fixtures and compare outputs in Node |
 | Biome | Development only: lint and formatting |
+| publint / @arethetypeswrong/cli | Development only: npm package metadata and type-resolution lint |
 
 ## Installation and local use
 
-Gin is not yet published on npm. The verified way to use it is to clone the repository and run the demo or tests:
+Gin is not yet published on npm. The repository build prepares the npm package artifact, but `package.json` intentionally keeps `private: true`; publishing and choosing the final package name or scope require separate owner permission.
+
+The verified way to use the repository today is to clone it and run the demo or tests:
 
 ```bash
 git clone https://github.com/Pepitoelchango/Gin.git
@@ -79,6 +82,32 @@ or install browsers and dependencies in one step documented by Playwright:
 ```bash
 npx playwright install --with-deps chromium firefox webkit
 ```
+
+## Package entrypoint and types
+
+`npm run build` creates two outputs:
+
+1. the demo/static application in `dist`, with runtime assets in `dist/assets`;
+2. the ESM-only browser library in `dist/lib`, with `dist/lib/gin.js`, declarations such as `dist/lib/index.d.ts`, and runtime assets in `dist/lib/assets`.
+
+`src/index.ts` is the public package entrypoint. It reexports the default `gin` builder, `preheat`, `processImage`, `processBatch`, `GinError` and the public API types; internal worker messages and normalization helpers are not exported. `package.json` points `main`, `module`, `types` and the root `exports` entry at the generated files while remaining private.
+
+When `dist/lib` is served at `/lib` with its complete directory structure, the browser package can be imported directly:
+
+```ts
+const { processImage } = await import('/lib/gin.js');
+```
+
+That static-library path is exercised in Playwright and produces bytes identical to sharp in the verified JPEG case. A bundler consumer can use the package root once the owner chooses and publishes a public npm name; no public npm name is claimed here. A Vite 8 consumer prototype copied and rewrote the worker and WASM assets referenced from `gin.js`; other bundlers need equivalent asset/worker handling. Direct static hosting must keep the sibling `assets/` directory next to it.
+
+The package is browser-only. It requires the same cross-origin isolation headers documented below because wasm-vips uses `SharedArrayBuffer`:
+
+```http
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: require-corp
+```
+
+After a build, `npm run lint:package` runs `publint` and `@arethetypeswrong/cli` against the package metadata and declarations. `npm pack --dry-run` shows the files that would be packed; this is a local inspection command, not publication.
 
 ## Short example
 
@@ -249,7 +278,8 @@ The main thread compiles the WASM module once and shares the compiled module wit
 | Metadata stripping | Available | EXIF/XMP/IPTC/orientation absence verified |
 | Timeout | Available | `GIN_TIMEOUT` and worker recreation verified |
 | `preheat()` | Available | engine initialization before first operation verified |
-| Licenses in `dist` | Available | link verified under a subpath |
+| Licenses in `dist` | Available | demo link verified under a subpath and package notices included |
+| npm package artifact | Available | entrypoint, declarations, pack lint and static `/lib/gin.js` processing verified |
 | `fit` other than `inside`/`cover` | Not available | outside current scope |
 | `entropy`/`attention` crop | Not available | outside current scope |
 | Rotation by arbitrary angle | Not available | outside current scope |
@@ -294,31 +324,31 @@ For static hosting, serve `*.wasm` as `application/wasm`, enable Brotli or gzip 
 
 ## Relative paths, licenses and hosting
 
-The build uses relative paths (`base: './'`). The subpath test serves `dist` under `/demo-subpath/`, processes a real image and verifies that assets are not requested from `/assets/` at the server root.
+The build uses relative paths (`base: './'`). The demo uses runtime assets in `dist/assets`; the packaged library uses a second copy in `dist/lib/assets`. Generated `dist/lib/gin.js` resolves its worker and WASM relative to its own module URL, so copying the complete `dist/lib` directory preserves that relationship under a subpath. The subpath test serves the demo `dist` under `/demo-subpath/`, and the package test imports `/lib/gin.js` and verifies that `/lib/assets/` worker/WASM files are requested.
 
-`npm run build` copies into `dist`:
+`npm run build` copies into the demo `dist` root:
 
 - `LICENSE`;
 - `THIRD_PARTY_NOTICES.md`;
 - the complete `licenses/` directory, with a generated HTML index.
 
-The demo includes a visible **Licenses** link to `./licenses/`, also verified under a subpath.
+The demo includes a visible **Licenses** link to `./licenses/`, also verified under a subpath. In the npm package artifact, `LICENSE`, `README.md`, `THIRD_PARTY_NOTICES.md` and the complete `licenses/` directory are selected at the package root; the generated wasm-vips notices also remain beside the library under `dist/lib/vips/`.
 
-Applications that distribute Gin to end users are responsible for exposing these notices. The recommended approach is to copy the generated `licenses/` directory or link prominently to `THIRD_PARTY_NOTICES.md` and the license index.
+Applications that distribute Gin to end users are responsible for exposing these notices. The recommended approach is to copy the package `licenses/` directory or link prominently to `THIRD_PARTY_NOTICES.md` and the license index.
 
 ## Measured weight
 
-Measurement of the current `dist` build after including licenses. “Raw” is physical size; “gzip” is the sum of compressing each file individually at level 9 with neutral timestamps, used only as a deterministic reference.
+Measurement of the current `dist` build after including licenses. “Raw” is physical size; “gzip” is the sum of compressing each file individually at level 9 with neutral timestamps, used only as a deterministic reference. `dist` now contains both the demo and the packaged library, so the WASM engine and notices exist once in `dist/assets`/`dist/vips` and once in `dist/lib/assets`/`dist/lib/vips`; a user downloads only the output their application uses.
 
 | Group | Raw | Reference gzip |
 |---|---:|---:|
-| Runtime engine (`vips.wasm` + Worker) | 4,046,296 bytes | 1,644,702 bytes |
-| `licenses/` directory | 265,673 bytes | 96,317 bytes |
-| wasm-vips notices already included in `public/vips/` | 4,409 bytes | 1,321 bytes |
-| Root license and notices | 20,260 bytes | 7,165 bytes |
-| **All file contents in `dist`** | **4,355,703 bytes** | — |
+| Runtime engine (`vips.wasm` + Worker), per output | 4,047,222 bytes | 1,645,031 bytes |
+| `licenses/` directory in the demo output | 267,975 bytes | 97,640 bytes |
+| wasm-vips notices in `dist/vips/` or `dist/lib/vips/`, per output | 4,409 bytes | 1,321 bytes |
+| Demo root license and notices | 20,929 bytes | 7,346 bytes |
+| **All file contents in `dist`, demo plus library** | **8,434,319 bytes** | — |
 
-The trimmed WASM engine dominates the initial download at about 4.0 MB raw. Legal documentation adds size but is not part of the path required to process an image unless the user opens the link.
+The trimmed WASM engine dominates either runtime download at about 4.0 MB raw. Legal documentation adds size but is not part of the path required to process an image unless the user opens the link.
 
 ## Differences from Sharp
 
@@ -350,10 +380,10 @@ In the verified reference case, Gin and sharp produced the same dimensions (**60
 
 1. Build or obtain a matching `vips.wasm` and browser glue pair. The recommended method is `scripts/build-engine.sh`.
 2. Replace both `engine/vips.wasm` and `engine/vips-es6.js` together; mixing glue and WASM files from different builds is unsupported.
-3. Run `npm run build`; Vite will emit a new `dist/assets/vips-<hash>.wasm`.
+3. Run `npm run build`; Vite will emit new demo and library assets at `dist/assets/vips-<hash>.wasm` and `dist/lib/assets/vips-<hash>.wasm`.
 4. Run `npm test` and `npm run test:e2e` before using it.
 
-The generated asset can also be physically replaced in an existing build only when compatible with the already bundled glue. Rebuilding from `engine/` is the recommended reproducible method. More detail is in `THIRD_PARTY_NOTICES.md`.
+A generated asset in either output can also be physically replaced in an existing build only when compatible with the already bundled glue. Rebuilding from `engine/` is the recommended reproducible method. More detail is in `THIRD_PARTY_NOTICES.md`.
 
 ## Credits and licenses
 

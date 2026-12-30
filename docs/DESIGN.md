@@ -13,8 +13,10 @@ Gin is a TypeScript library for processing JPEG, PNG and WebP images inside the 
 | Vitest | 5.1.2 | Unit tests | https://vitest.dev/guide/ |
 | Playwright | 1.66.1 | Real browser tests | https://playwright.dev/docs/intro |
 | sharp | 0.35.6 | Comparison and local test-image generation; development only | https://sharp.pixelplumbing.com/ |
+| publint | 0.3.25 | Package artifact lint; development only | https://github.com/publint/publint |
+| @arethetypeswrong/cli | 0.18.6 | Package type-resolution lint; development only | https://github.com/arethetypeswrong/arethetypeswrong.github.io |
 
-Versions were checked against npm and official documentation on 2026-12-26. `package.json` pins them without ranges.
+The original versions were checked against npm and official documentation on 2026-12-26; the two package lint tools were checked on 2026-12-30. `package.json` records exact versions for the components above.
 
 ## Architecture
 
@@ -39,13 +41,40 @@ flowchart LR
 - If an operation exceeds its timeout, its worker is terminated and recreated lazily on a later operation; the active promise rejects with `GIN_TIMEOUT`.
 - Each recreated worker uses a different `gin-instance` URL parameter. WebKit was observed to block reuse of the exact URL of a terminated worker under COEP; the unique URL avoids that failure without changing the served code.
 - If engine initialization fails, the rejected promise is discarded inside the worker. A new attempt loads wasm-vips again; the WASM failure test confirmed that the first error is clear and the second attempt processes correctly.
-- The unused `vips-es6-*.js` backup glue chunk emitted during bundling is removed from `dist` after bundling. Browser tests verify that it is not requested.
+- The unused `vips-es6-*.js` backup glue chunk emitted during bundling is removed after bundling in both the demo output (`dist/assets`) and package output (`dist/lib/assets`). Browser tests verify that it is not requested.
 
 ## Relative paths and subpath hosting
 
 The build uses `base: './'` in Vite. Generated HTML references `./assets/...`, not `/assets/...`. The worker URL is resolved with `new URL(workerEntryUrl, globalThis.location.href)`, and wasm-vips locates `vips.wasm` relative to the worker bundle itself.
 
 The test `build served from a subpath processes a real image` serves `dist` from `/demo-subpath/`, processes the reference case and verifies that no requests were made to `/assets/...` at the server root. It passed in Chromium, Firefox and WebKit.
+
+## Package build and declarations
+
+Gin uses a normal Vite production build for the npm package artifact instead of Vite library mode. A Vite 8 library-mode prototype forced the multi-megabyte WASM binary into base64 inline data and produced several bundles of roughly 5 MB, so that mode is unsuitable for this engine. `vite.package.config.ts` therefore uses a single JavaScript input, `src/index.ts`, with `preserveEntrySignatures: 'strict'` and `output.entryFileNames = 'gin.js'`; it is otherwise the same browser-oriented build configuration: `base: './'`, the `gin-engine` alias, module workers and target `es2022`.
+
+The package output layout is:
+
+```text
+dist/lib/gin.js
+dist/lib/index.d.ts
+dist/lib/gin.d.ts
+dist/lib/errors.d.ts
+dist/lib/messages.d.ts
+dist/lib/resize.d.ts
+dist/lib/assets/worker-<hash>.js
+dist/lib/assets/vips-<hash>.wasm
+dist/lib/vips/LICENSE.wasm-vips
+dist/lib/vips/THIRD-PARTY-NOTICES.wasm-vips.md
+```
+
+`gin.js` remains small; the worker and WASM stay as physical sibling assets rather than inline data. Vite emits their references relative to `import.meta.url`, so direct static hosting works when the complete `dist/lib` directory is copied and the sibling `assets/` directory remains next to `gin.js`. The package E2E test imports `/lib/gin.js` from the production preview, processes a JPEG and compares the bytes exactly against sharp while checking that `/lib/assets/` worker/WASM requests occurred. A Vite 8 consumer prototype also copied/reworked those assets correctly during its own build. Other bundlers need equivalent support for the standard `import.meta.url` asset/worker pattern or must serve the static files unchanged.
+
+`src/index.ts` is the only public source entrypoint. It reexports the default `gin` builder, `preheat`, `processImage`, `processBatch`, `GinError` and public API types. It deliberately does not export worker protocols or internal normalization helpers. Internal source imports use explicit `.js` extensions because emitted declarations must also resolve under `moduleResolution: nodenext`; TypeScript does not rewrite extensionless imports in declaration output.
+
+`tsconfig.package.json` extends the strict project configuration with `declaration` and `emitDeclarationOnly`, uses `rootDir: 'src'` and writes declarations beside `gin.js` in `dist/lib`. The main `npm run build` order is deliberate: typecheck, demo build, package JavaScript build, then declarations. The package JavaScript build uses `emptyOutDir` for `dist/lib`, so declarations must be emitted after it rather than before it.
+
+The package is ESM-only and browser-only. `package.json` points `main`, `module`, `types` and the root `exports` entry at the generated files, exposes `./package.json`, restricts packed files to `dist/lib`, `licenses` and `THIRD_PARTY_NOTICES.md` besides automatically included root files, marks `sideEffects: false` and keeps `private: true`. Keeping it private is intentional: publishing and the final public npm name/scope remain owner decisions. `npm run lint:package` runs `publint` plus `attw --pack . --profile esm-only` against the built artifact; both are development-only package lint dependencies.
 
 ## Browser isolation requirement
 
@@ -198,11 +227,11 @@ The implementation uses uniform scale on both axes (`resize(scale, { vscale: sca
 
 ## Distribution and license decisions
 
-- Gin is not published on npm; the README only claims verified local use from the repository.
+- Gin is not published on npm. The build prepares a private package artifact, but publication and the final npm name/scope require separate owner permission.
 - Gin's own code uses Apache-2.0 with the generic holder `Gin contributors`, without personal data.
-- `THIRD_PARTY_NOTICES.md` identifies name, version, authors/attribution, license, source and use of wasm-vips, libvips, sharp and the libraries bundled in the trimmed engine.
-- `licenses/` preserves legal texts without modification. `npm run build` copies `LICENSE`, `THIRD_PARTY_NOTICES.md` and that directory to `dist`; the Vite plugin generates an HTML index so the demo's "Licenses" link also works under a subpath.
-- The engine is a custom trimmed wasm-vips/libvips build kept in `engine/`; `scripts/build-engine.sh` documents and reproduces its exact upstream commit plus local build-configuration patch.
+- `THIRD_PARTY_NOTICES.md` identifies name, version, authors/attribution, license, source and use of wasm-vips, libvips, sharp, package lint tools and the libraries bundled in the trimmed engine.
+- `licenses/` preserves legal texts without modification. `npm run build` copies `LICENSE`, `THIRD_PARTY_NOTICES.md` and that directory to the demo `dist`; the Vite plugin generates an HTML index so the demo's "Licenses" link also works under a subpath. The npm package artifact includes those notices at the package root through `files`, while the library output keeps the wasm-vips-generated notices under `dist/lib/vips/`.
+- The engine is a custom trimmed wasm-vips/libvips build kept in `engine/`; `scripts/build-engine.sh` documents and reproduces its exact upstream commit plus local build-configuration patch. The WASM remains a separate replaceable asset in both the demo output (`dist/assets`) and package output (`dist/lib/assets`).
 - No Sharp code was copied; sharp remains limited to development, fixtures and comparisons.
 - Temporary work state does not belong in the repository: it stays outside Git, for example in `.local/` or a local log.
 

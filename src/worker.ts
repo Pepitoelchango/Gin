@@ -8,7 +8,7 @@ import type {
   WorkerMessage,
   WorkerRequest,
   WorkerResponse
-} from './messages';
+} from './messages.js';
 
 interface VipsImage {
   readonly width: number;

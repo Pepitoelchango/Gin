@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import gin, { processImage } from './gin';
-import { coverPositionValues, normalizeCoverPosition } from './resize';
+import gin, { processImage } from './gin.js';
+import { coverPositionValues, normalizeCoverPosition } from './resize.js';
 
 const input = new Uint8Array([0xff, 0xd8, 0xff]);
 

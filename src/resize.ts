@@ -1,4 +1,4 @@
-import { GinError } from './errors';
+import { GinError } from './errors.js';
 
 export type CoverPosition =
   | 'centre'
