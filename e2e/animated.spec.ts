@@ -73,6 +73,10 @@ test('animated WebP defaults preserve all frames and animated false or static fo
       .resize({ width: 32, height: 32, fit: 'cover', position: 'attention' })
       .jpeg()
       .toBuffer();
+    const entropyExactTargetOutput = await gin(inputBytes)
+      .resize({ width: 64, height: 48, fit: 'cover', position: 'entropy' })
+      .webp({ quality: 80 })
+      .toBuffer();
 
     return {
       animated: { base64: encode(animatedOutput.data), width: animatedOutput.width, height: animatedOutput.height },
@@ -95,7 +99,12 @@ test('animated WebP defaults preserve all frames and animated false or static fo
       entropyFailure,
       attentionFailure,
       entropyFirstFrame: { width: entropyFirstFrameOutput.width, height: entropyFirstFrameOutput.height },
-      attentionJpeg: { width: attentionJpegOutput.width, height: attentionJpegOutput.height }
+      attentionJpeg: { width: attentionJpegOutput.width, height: attentionJpegOutput.height },
+      entropyExactTarget: {
+        base64: encode(entropyExactTargetOutput.data),
+        width: entropyExactTargetOutput.width,
+        height: entropyExactTargetOutput.height
+      }
     };
   }, Array.from(input));
 
@@ -126,6 +135,14 @@ test('animated WebP defaults preserve all frames and animated false or static fo
   expect(result.attentionFailure.message).toContain('not supported for animated multipage WebP output');
   expect(result.entropyFirstFrame).toEqual({ width: 32, height: 32 });
   expect(result.attentionJpeg).toEqual({ width: 32, height: 32 });
+  const entropyExactTargetBytes = Buffer.from(result.entropyExactTarget.base64, 'base64');
+  const sharpEntropyExactTarget = await sharp(input, { animated: true })
+    .resize({ width: 64, height: 48, fit: 'cover', position: 'entropy' })
+    .webp({ quality: 80 })
+    .toBuffer();
+  expect(entropyExactTargetBytes.equals(sharpEntropyExactTarget)).toBe(true);
+  expect(result.entropyExactTarget).toMatchObject({ width: 64, height: 48 });
+  expect(await outputMetadata(entropyExactTargetBytes)).toEqual({ width: 64, height: 48, pages: 2, delay: [80, 80], loop: 0 });
 });
 
 test('animated inside and fill resize match sharp byte for byte with and without exact preload', async ({ page }) => {

@@ -944,16 +944,16 @@ function processImage(request: WorkerRequest, engine: VipsEngine): WorkerRespons
       const outputWidth = Math.min(inputWidth, pipeline.resize.width ?? inputWidth);
       const outputHeight = Math.min(inputHeight, pipeline.resize.height ?? inputHeight);
       const dynamicPosition = pipeline.resize.position === 16 || pipeline.resize.position === 17;
-      if (animatedMultipage && dynamicPosition) {
-        return {
-          id: request.id,
-          ok: false,
-          code: 'GIN_INPUT_TYPE',
-          message:
-            'entropy and attention positions are not supported for animated multipage WebP output. Use animated: false or export JPEG/PNG for first-frame smart cropping.'
-        };
-      }
       if (inputWidth !== outputWidth || inputHeight !== outputHeight) {
+        if (animatedMultipage && dynamicPosition) {
+          return {
+            id: request.id,
+            ok: false,
+            code: 'GIN_INPUT_TYPE',
+            message:
+              'entropy and attention positions are not supported for animated multipage WebP output. Use animated: false or export JPEG/PNG for first-frame smart cropping.'
+          };
+        }
         if (dynamicPosition) {
           image = image.smartcrop(outputWidth, outputHeight, {
             interesting: pipeline.resize.position === 16 ? 2 : 3,
