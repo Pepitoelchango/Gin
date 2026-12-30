@@ -6,6 +6,7 @@ import type {
   PipelineRequest,
   ProgressStage,
   ResizeRequest,
+  RotationAngle,
   WorkerFailure,
   WorkerMessage,
   WorkerProcessSuccess,
@@ -14,7 +15,7 @@ import type {
 } from './messages';
 import workerEntryUrl from './worker.ts?worker&url';
 
-export type { MetadataResult, OutputFormat } from './messages';
+export type { MetadataResult, OutputFormat, RotationAngle } from './messages';
 
 export type GinInput = File | Blob | ArrayBuffer | Uint8Array;
 
@@ -664,6 +665,10 @@ function normalizePngFilter(filter: PngFilter | undefined): number | undefined {
 
 class GinPipeline {
   private autorotate = false;
+  private rotationAngle: RotationAngle | undefined;
+  private rotationOrder: number | undefined;
+  private resizeOrder: number | undefined;
+  private nextOperationOrder = 0;
   private resizeRequest: ResizeRequest | undefined;
   private outputFormat: OutputFormat = 'jpeg';
   private outputQuality: number | undefined;
@@ -699,8 +704,25 @@ class GinPipeline {
     return this.options.maxPixels ?? DEFAULT_LIMIT_INPUT_PIXELS;
   }
 
-  rotate(): this {
-    this.autorotate = true;
+  /**
+   * Rotate clockwise by 90, 180 or 270 degrees. Without an angle, apply automatic EXIF orientation.
+   * Automatic orientation is treated as the initial operation; an explicit angle follows it and its
+   * position relative to `resize()` follows the chain order.
+   */
+  rotate(angle?: RotationAngle): this {
+    if (angle === undefined) {
+      this.autorotate = true;
+      return this;
+    }
+    if (![90, 180, 270].includes(angle)) {
+      throw new GinError('GIN_INPUT_TYPE', 'angle must be one of: 90, 180, 270.');
+    }
+    if (this.rotationAngle !== undefined) {
+      throw new GinError('GIN_INPUT_TYPE', 'rotate(angle) can only be used once per pipeline.');
+    }
+    this.rotationAngle = angle;
+    this.rotationOrder = this.nextOperationOrder;
+    this.nextOperationOrder += 1;
     return this;
   }
 
@@ -732,6 +754,8 @@ class GinPipeline {
       request.kernel = options.kernel;
     }
     this.resizeRequest = request;
+    this.resizeOrder = this.nextOperationOrder;
+    this.nextOperationOrder += 1;
     return this;
   }
 
@@ -821,6 +845,14 @@ class GinPipeline {
       autorotate: this.autorotate,
       format: this.outputFormat
     };
+    if (this.rotationAngle !== undefined) {
+      pipeline.rotate = this.rotationAngle;
+      pipeline.rotateBeforeResize =
+        this.resizeRequest !== undefined &&
+        this.rotationOrder !== undefined &&
+        this.resizeOrder !== undefined &&
+        this.rotationOrder < this.resizeOrder;
+    }
     if (this.resizeRequest !== undefined) {
       pipeline.resize = this.resizeRequest;
     }

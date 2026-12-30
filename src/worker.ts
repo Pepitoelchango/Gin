@@ -1,11 +1,23 @@
 import Vips from 'gin-engine';
-import type { MetadataResult, OutputFormat, ProgressStage, WorkerFailure, WorkerMessage, WorkerRequest, WorkerResponse } from './messages';
+import type {
+  MetadataResult,
+  OutputFormat,
+  ProgressStage,
+  RotationAngle,
+  WorkerFailure,
+  WorkerMessage,
+  WorkerRequest,
+  WorkerResponse
+} from './messages';
 
 interface VipsImage {
   readonly width: number;
   readonly height: number;
   readonly interpretation: string;
   autorot(): VipsImage;
+  rot90(): VipsImage;
+  rot180(): VipsImage;
+  rot270(): VipsImage;
   iccTransform(outputProfile: string, options?: { embedded?: boolean; intent?: string }): VipsImage;
   resize(scale: number, options?: { vscale?: number; kernel?: string }): VipsImage;
   writeToBuffer(formatString: string, options?: Record<string, number | boolean>): Uint8Array;
@@ -446,11 +458,23 @@ function validateResponse(request: WorkerRequest, engine: VipsEngine): WorkerRes
   }
 }
 
-function resizeScale(image: VipsImage, resize: NonNullable<WorkerRequest['pipeline']>['resize'], orientation: number): number {
+function rotationSwapsAxes(angle: RotationAngle | undefined): boolean {
+  return angle === 90 || angle === 270;
+}
+
+function resizeScale(
+  image: VipsImage,
+  resize: NonNullable<WorkerRequest['pipeline']>['resize'],
+  orientation: number,
+  preResizeRotation?: RotationAngle
+): number {
   if (resize === undefined) {
     return 1;
   }
-  const swapsAxes = orientation >= 5 && orientation <= 8;
+  let swapsAxes = orientation >= 5 && orientation <= 8;
+  if (rotationSwapsAxes(preResizeRotation)) {
+    swapsAxes = !swapsAxes;
+  }
   const resizeWidth = swapsAxes ? image.height : image.width;
   const resizeHeight = swapsAxes ? image.width : image.height;
   const scales: number[] = [];
@@ -469,7 +493,7 @@ function resizeScale(image: VipsImage, resize: NonNullable<WorkerRequest['pipeli
 
 function preloadForResize(request: WorkerRequest, engine: VipsEngine, image: VipsImage, orientation: number): VipsImage | null {
   const pipeline = request.pipeline;
-  if (pipeline?.resize === undefined) {
+  if (pipeline?.resize === undefined || pipeline.rotateBeforeResize === true) {
     return null;
   }
   const scale = resizeScale(image, pipeline.resize, orientation);
@@ -528,8 +552,20 @@ function processImage(request: WorkerRequest, engine: VipsEngine): WorkerRespons
       images.push(image);
     }
 
+    const rotateBeforeResize = pipeline.rotateBeforeResize === true ? pipeline.rotate : undefined;
+    const scale = pipeline.resize === undefined ? 1 : resizeScale(image, pipeline.resize, orientation, rotateBeforeResize);
+    let autorotationApplied = false;
+    if (rotateBeforeResize !== undefined) {
+      if (pipeline.autorotate) {
+        image = image.autorot();
+        images.push(image);
+        autorotationApplied = true;
+      }
+      image = rotateBeforeResize === 90 ? image.rot90() : rotateBeforeResize === 180 ? image.rot180() : image.rot270();
+      images.push(image);
+    }
+
     if (pipeline.resize !== undefined) {
-      const scale = resizeScale(image, pipeline.resize, orientation);
       if (scale !== 1) {
         image = image.resize(scale, {
           vscale: scale,
@@ -539,8 +575,13 @@ function processImage(request: WorkerRequest, engine: VipsEngine): WorkerRespons
       }
     }
 
-    if (pipeline.autorotate) {
+    if (pipeline.autorotate && !autorotationApplied) {
       image = image.autorot();
+      images.push(image);
+    }
+
+    if (pipeline.rotate !== undefined && rotateBeforeResize === undefined) {
+      image = pipeline.rotate === 90 ? image.rot90() : pipeline.rotate === 180 ? image.rot180() : image.rot270();
       images.push(image);
     }
 

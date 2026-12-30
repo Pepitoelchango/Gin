@@ -558,6 +558,82 @@ test('oriented EXIF jpeg matches sharp byte for byte after resize', async ({ pag
   expect(actual.equals(expected)).toBe(true);
 });
 
+test('explicit right-angle rotations match sharp and preserve chain order', async ({ page }) => {
+  await openDevPage(page);
+  const jpegBytes = await fixtureBytes('sample-1200x800.jpg');
+  const exifBytes = await fixtureBytes('exif6-1200x800.jpg');
+  const encodeSharp = async (pipeline: {
+    jpeg: (options: { quality: number; progressive: boolean }) => { toBuffer: () => Promise<Buffer> };
+  }) => (await pipeline.jpeg({ quality: 82, progressive: false }).toBuffer()).toString('base64');
+
+  const expected = {
+    angles: await Promise.all(
+      [90, 180, 270].map(async (angle) => ({
+        angle,
+        base64: await encodeSharp(sharp(Buffer.from(jpegBytes)).rotate(angle as 90 | 180 | 270))
+      }))
+    ),
+    rotateThenResize: await encodeSharp(
+      sharp(Buffer.from(jpegBytes)).rotate(90).resize({ width: 320, fit: 'inside', withoutEnlargement: true })
+    ),
+    resizeThenRotate: await encodeSharp(
+      sharp(Buffer.from(jpegBytes)).resize({ width: 320, fit: 'inside', withoutEnlargement: true }).rotate(90)
+    ),
+    exifThenAngle: await encodeSharp(
+      sharp(Buffer.from(exifBytes)).rotate().rotate(90).resize({ width: 900, height: 900, fit: 'inside', withoutEnlargement: true })
+    )
+  };
+
+  const results = await page.evaluate(
+    async ({ jpeg, exif }) => {
+      const { default: gin } = await import('/src' + '/gin.ts');
+      const encode = (bytes: Uint8Array): string => {
+        let binary = '';
+        for (let index = 0; index < bytes.length; index += 8192) {
+          binary += String.fromCharCode(...bytes.subarray(index, index + 8192));
+        }
+        return btoa(binary);
+      };
+      const pack = async (pipeline: {
+        jpeg: (options: { quality: number }) => { toBuffer: () => Promise<{ data: Uint8Array; width: number; height: number }> };
+      }) => {
+        const output = await pipeline.jpeg({ quality: 82 }).toBuffer();
+        return { base64: encode(output.data), width: output.width, height: output.height };
+      };
+      const jpegInput = new Uint8Array(jpeg);
+      const exifInput = new Uint8Array(exif);
+      return {
+        angles: await Promise.all(
+          [90, 180, 270].map(async (angle) => ({
+            angle,
+            ...(await pack(gin(jpegInput).rotate(angle as 90 | 180 | 270)))
+          }))
+        ),
+        rotateThenResize: await pack(gin(jpegInput).rotate(90).resize({ width: 320, fit: 'inside', withoutEnlargement: true })),
+        resizeThenRotate: await pack(gin(jpegInput).resize({ width: 320, fit: 'inside', withoutEnlargement: true }).rotate(90)),
+        exifThenAngle: await pack(
+          gin(exifInput).rotate().rotate(90).resize({ width: 900, height: 900, fit: 'inside', withoutEnlargement: true })
+        )
+      };
+    },
+    { jpeg: jpegBytes, exif: exifBytes }
+  );
+
+  for (const item of results.angles) {
+    const expectedItem = expected.angles.find((candidate) => candidate.angle === item.angle);
+    expect(expectedItem).toBeDefined();
+    expect(item.width).toBe(item.angle === 180 ? 1200 : 800);
+    expect(item.height).toBe(item.angle === 180 ? 800 : 1200);
+    expect(item.base64).toBe(expectedItem?.base64);
+  }
+  expect([results.rotateThenResize.width, results.rotateThenResize.height]).toEqual([320, 480]);
+  expect(results.rotateThenResize.base64).toBe(expected.rotateThenResize);
+  expect([results.resizeThenRotate.width, results.resizeThenRotate.height]).toEqual([213, 320]);
+  expect(results.resizeThenRotate.base64).toBe(expected.resizeThenRotate);
+  expect([results.exifThenAngle.width, results.exifThenAngle.height]).toEqual([900, 600]);
+  expect(results.exifThenAngle.base64).toBe(expected.exifThenAngle);
+});
+
 test('jpeg converts grayscale, P3 and CMYK to sRGB like sharp', async ({ page }) => {
   await openDevPage(page);
 

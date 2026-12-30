@@ -2,6 +2,8 @@ import type { GinErrorCode } from './errors';
 
 export type OutputFormat = 'jpeg' | 'png' | 'webp';
 
+export type RotationAngle = 90 | 180 | 270;
+
 export interface ResizeRequest {
   width?: number;
   height?: number;
@@ -12,6 +14,8 @@ export interface ResizeRequest {
 
 export interface PipelineRequest {
   autorotate: boolean;
+  rotate?: RotationAngle;
+  rotateBeforeResize?: boolean;
   resize?: ResizeRequest;
   format: OutputFormat;
   quality?: number;

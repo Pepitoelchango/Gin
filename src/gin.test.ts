@@ -11,6 +11,19 @@ describe('API validation', () => {
     );
   });
 
+  it('rejects unsupported explicit rotation angles', () => {
+    expect(() => gin(input).rotate(45 as never)).toThrow('angle must be one of: 90, 180, 270.');
+    expect(() => gin(input).rotate(0 as never)).toThrow('angle must be one of: 90, 180, 270.');
+    expect(() => gin(input).rotate(90).rotate(180)).toThrow('rotate(angle) can only be used once per pipeline.');
+  });
+
+  it('accepts explicit right-angle rotations', () => {
+    expect(() => gin(input).rotate(90)).not.toThrow();
+    expect(() => gin(input).rotate(180)).not.toThrow();
+    expect(() => gin(input).rotate(270)).not.toThrow();
+    expect(() => gin(input).rotate().rotate(90)).not.toThrow();
+  });
+
   it('rejects out-of-range qualities', () => {
     expect(() => gin(input).jpeg({ quality: 0 })).toThrow('quality must be an integer between 1 and 100.');
     expect(() => gin(input).webp({ quality: 101 })).toThrow('quality must be an integer between 1 and 100.');
