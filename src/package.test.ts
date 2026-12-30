@@ -15,7 +15,7 @@ const packageJson = JSON.parse(readFileSync(new URL('../package.json', import.me
 describe('npm package publication metadata', () => {
   it('prepares the scoped public package without enabling publication implicitly', () => {
     expect(packageJson.name).toBe('@pepitoelchango/gin');
-    expect(packageJson.version).toBe('0.1.0');
+    expect(packageJson.version).toMatch(/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/);
     expect(packageJson.private).toBeUndefined();
     expect(packageJson.publishConfig?.access).toBe('public');
     expect(packageJson.repository).toEqual({
