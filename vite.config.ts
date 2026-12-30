@@ -94,6 +94,6 @@ export default defineConfig({
   },
   plugins: [copyLicenses(), removeUnusedEngineGlue()],
   test: {
-    include: ['src/**/*.test.ts']
+    include: ['src/**/*.test.ts', 'scripts/**/*.test.mjs']
   }
 });

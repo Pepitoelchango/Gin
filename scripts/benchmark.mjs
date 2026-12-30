@@ -1,17 +1,28 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, readlinkSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { brotliCompressSync, gzipSync, constants as zlibConstants } from 'node:zlib';
 import { chromium, firefox, webkit } from '@playwright/test';
 import sharp from 'sharp';
+import {
+  cacheControlForPath,
+  categoryForPath,
+  compressionConfig,
+  extensionOfPathname,
+  isCompressibleExtension,
+  negotiateEncoding
+} from './startup-http-utils.mjs';
 
 const DIST = path.resolve('dist');
 const FIXTURE_DIR = path.resolve('.local/benchmark-fixtures');
 const DEFAULT_OUTPUT = '.local/benchmark-base.json';
 const DEFAULT_MARKDOWN = '.local/benchmark-base.md';
+const DEFAULT_AUDIT_OUTPUT = '.local/startup-audit.json';
+const DEFAULT_AUDIT_MARKDOWN = '.local/startup-audit.md';
 
 function numberOption(name, fallback) {
   const index = process.argv.indexOf(name);
@@ -35,11 +46,14 @@ const HOT_ITERATIONS = numberOption('--hot-iterations', 30);
 const WARMUPS = numberOption('--warmups', 3);
 const COLD_STARTS = numberOption('--cold-starts', 10);
 const BATCH_JOBS = numberOption('--batch-jobs', 8);
-const OUTPUT = stringOption('--output', DEFAULT_OUTPUT);
-const MARKDOWN = stringOption('--markdown', DEFAULT_MARKDOWN);
+const STARTUP_AUDIT = process.argv.includes('--startup-audit');
+const OUTPUT = stringOption('--output', STARTUP_AUDIT ? DEFAULT_AUDIT_OUTPUT : DEFAULT_OUTPUT);
+const MARKDOWN = stringOption('--markdown', STARTUP_AUDIT ? DEFAULT_AUDIT_MARKDOWN : DEFAULT_MARKDOWN);
 const LABEL = stringOption('--label', 'base');
 const COMPARE = stringOption('--compare', null);
 const QUICK = process.argv.includes('--quick');
+const CACHE_REPEATS = numberOption('--cache-repeats', 5);
+const IDENTITY_CACHE_REPEATS = numberOption('--identity-cache-repeats', 2);
 const PREHEAT_COLD = process.argv.includes('--preheat-cold');
 const EFFECTIVE_RUNS = QUICK ? 1 : RUNS;
 const EFFECTIVE_HOT_ITERATIONS = QUICK ? 2 : HOT_ITERATIONS;
@@ -261,7 +275,68 @@ const contentTypes = {
   '.webp': 'image/webp'
 };
 
-async function startServer() {
+const gzipMemo = new Map();
+const brotliMemo = new Map();
+
+function gzipData(data) {
+  const key = sha256(data);
+  if (!gzipMemo.has(key)) {
+    gzipMemo.set(key, gzipSync(data, { level: compressionConfig.gzip.level }));
+  }
+  return gzipMemo.get(key);
+}
+
+function brotliData(data) {
+  const key = sha256(data);
+  if (!brotliMemo.has(key)) {
+    brotliMemo.set(
+      key,
+      brotliCompressSync(data, {
+        params: {
+          [zlibConstants.BROTLI_PARAM_QUALITY]: compressionConfig.brotli.quality
+        }
+      })
+    );
+  }
+  return brotliMemo.get(key);
+}
+
+function compressedCacheKey(filePath, fileStat, encoding) {
+  return `${filePath}:${fileStat.size}:${fileStat.mtimeMs}:${encoding}`;
+}
+
+function walkFiles(directory) {
+  const files = [];
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const filePath = path.join(directory, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...walkFiles(filePath));
+    } else if (entry.isFile()) {
+      files.push(filePath);
+    }
+  }
+  return files;
+}
+
+async function precomputeCompressedAssets() {
+  const cache = new Map();
+  for (const filePath of walkFiles(DIST)) {
+    const extension = path.extname(filePath);
+    if (!isCompressibleExtension(extension)) {
+      continue;
+    }
+    const [data, fileStat] = await Promise.all([readFile(filePath), stat(filePath)]);
+    cache.set(compressedCacheKey(filePath, fileStat, 'gzip'), gzipData(data));
+    cache.set(compressedCacheKey(filePath, fileStat, 'br'), brotliData(data));
+  }
+  return cache;
+}
+
+async function startServer(options = {}) {
+  const cacheProfile = options.cacheProfile ?? 'no-store';
+  const compression = options.compression ?? false;
+  const compressedAssets = compression ? await precomputeCompressedAssets() : new Map();
+  const requestLog = [];
   const server = createServer((request, response) => {
     void (async () => {
       try {
@@ -286,15 +361,58 @@ async function startServer() {
           }
         }
 
-        const data = await readFile(filePath);
-        response.writeHead(200, {
+        const [data, fileStat] = await Promise.all([readFile(filePath), stat(filePath)]);
+        const extension = extensionOfPathname(requestUrl.pathname);
+        const acceptEncoding = request.headers['accept-encoding'] ?? '';
+        const encoding = compression ? negotiateEncoding(acceptEncoding, extension) : 'identity';
+        let body = data;
+        if (encoding !== 'identity') {
+          const key = compressedCacheKey(filePath, fileStat, encoding);
+          body = compressedAssets.get(key) ?? (encoding === 'br' ? brotliData(data) : gzipData(data));
+          compressedAssets.set(key, body);
+        }
+
+        const etag = `"${sha256(data)}"`;
+        const lastModified = fileStat.mtime.toUTCString();
+        const cacheControl = cacheControlForPath(requestUrl.pathname, cacheProfile);
+        const ifNoneMatch = request.headers['if-none-match'] ?? '';
+        const etagMatches = ifNoneMatch.split(',').some((value) => value.trim() === etag || value.trim() === '*');
+        const ifModifiedSince = Date.parse(request.headers['if-modified-since'] ?? '');
+        const modifiedSinceMatches = Number.isFinite(ifModifiedSince) && ifModifiedSince >= Math.floor(fileStat.mtimeMs / 1000) * 1000;
+        const notModified = etagMatches || modifiedSinceMatches;
+        const status = notModified ? 304 : 200;
+        const headers = {
           'Content-Type': contentTypes[path.extname(filePath)] ?? 'application/octet-stream',
-          'Cache-Control': 'no-store',
+          'Cache-Control': cacheControl,
+          ETag: etag,
+          'Last-Modified': lastModified,
+          Vary: 'Accept-Encoding',
           'Cross-Origin-Opener-Policy': 'same-origin',
           'Cross-Origin-Embedder-Policy': 'require-corp',
           'Cross-Origin-Resource-Policy': 'same-origin'
+        };
+        if (encoding !== 'identity' && !notModified) {
+          headers['Content-Encoding'] = encoding;
+        }
+        if (!notModified) {
+          headers['Content-Length'] = body.length;
+        }
+        response.writeHead(status, headers);
+        response.end(notModified ? undefined : body);
+        requestLog.push({
+          method: request.method,
+          url: request.url,
+          pathname: requestUrl.pathname,
+          category: categoryForPath(requestUrl.pathname),
+          status,
+          contentType: headers['Content-Type'],
+          cacheControl,
+          acceptEncoding,
+          encoding: notModified ? 'not-modified' : encoding,
+          uncompressedBytes: data.length,
+          sentBytes: notModified ? 0 : body.length,
+          compressedBytes: notModified ? 0 : body.length
         });
-        response.end(data);
       } catch {
         response.writeHead(404).end('not found');
       }
@@ -306,8 +424,559 @@ async function startServer() {
   });
   return {
     server,
+    cacheProfile,
+    compression,
+    precompressedVariants: compressedAssets.size,
+    requestLog,
+    markLog: () => requestLog.length,
+    logSince: (mark) => requestLog.slice(mark),
     url: `http://127.0.0.1:${server.address().port}/bench.html`
   };
+}
+
+function findAsset(directory, prefix, extension) {
+  const file = readdirSync(directory).find((name) => name.startsWith(prefix) && name.endsWith(extension));
+  if (file === undefined) {
+    throw new Error(`Missing built asset ${prefix}*${extension} in ${directory}`);
+  }
+  return path.join(directory, file);
+}
+
+async function measureArtifact(filePath, label) {
+  const data = await readFile(filePath);
+  return {
+    label,
+    path: path.relative(process.cwd(), filePath),
+    bytes: data.length,
+    gzipBytes: gzipData(data).length,
+    brotliBytes: brotliData(data).length,
+    sha256: sha256(data)
+  };
+}
+
+async function measureArtifactGroup(files) {
+  const measured = [];
+  for (const [label, filePath] of files) {
+    measured.push(await measureArtifact(filePath, label));
+  }
+  const total = measured.reduce(
+    (accumulator, file) => ({
+      bytes: accumulator.bytes + file.bytes,
+      gzipBytes: accumulator.gzipBytes + file.gzipBytes,
+      brotliBytes: accumulator.brotliBytes + file.brotliBytes
+    }),
+    { bytes: 0, gzipBytes: 0, brotliBytes: 0 }
+  );
+  return { files: measured, total };
+}
+
+function measurePackageArchive() {
+  const result = spawnSync('npm', ['pack', '--dry-run', '--json'], { encoding: 'utf8' });
+  if (result.status !== 0) {
+    process.stdout.write(result.stdout);
+    process.stderr.write(result.stderr);
+    throw new Error('npm pack --dry-run --json failed');
+  }
+  const parsed = JSON.parse(result.stdout)[0];
+  return {
+    fileCount: parsed.files.length,
+    sizeBytes: parsed.size,
+    unpackedSizeBytes: parsed.unpackedSize,
+    files: parsed.files.map((file) => ({ path: file.path, sizeBytes: file.size }))
+  };
+}
+
+async function measureArtifactInventory() {
+  const distAssets = path.join(DIST, 'assets');
+  const libAssets = path.join(DIST, 'lib', 'assets');
+  const library = await measureArtifactGroup([
+    ['library entry', path.join(DIST, 'lib', 'gin.js')],
+    ['library worker', findAsset(libAssets, 'worker-', '.js')],
+    ['library WASM', findAsset(libAssets, 'vips-', '.wasm')]
+  ]);
+  const demoBench = await measureArtifactGroup([
+    ['benchmark entry', findAsset(distAssets, 'bench-', '.js')],
+    ['Gin browser chunk', findAsset(distAssets, 'gin-', '.js')],
+    ['demo worker', findAsset(distAssets, 'worker-', '.js')],
+    ['demo WASM', findAsset(distAssets, 'vips-', '.wasm')]
+  ]);
+  const demoMain = await measureArtifactGroup([
+    ['demo entry', findAsset(distAssets, 'main-', '.js')],
+    ['Gin browser chunk', findAsset(distAssets, 'gin-', '.js')],
+    ['demo worker', findAsset(distAssets, 'worker-', '.js')],
+    ['demo WASM', findAsset(distAssets, 'vips-', '.wasm')]
+  ]);
+  return {
+    compression: compressionConfig,
+    library,
+    demoBench,
+    demoMain,
+    packageArchive: measurePackageArchive()
+  };
+}
+
+function summarizeNetworkEntries(entries) {
+  const categories = {};
+  const encodings = {};
+  const acceptEncodings = [...new Set(entries.map((entry) => entry.acceptEncoding).filter((value) => value !== ''))];
+  for (const entry of entries) {
+    categories[entry.category] ??= {
+      requests: 0,
+      status200: 0,
+      status304: 0,
+      uncompressedBytes: 0,
+      sentBytes: 0,
+      encodings: {}
+    };
+    const category = categories[entry.category];
+    category.requests += 1;
+    category.uncompressedBytes += entry.uncompressedBytes;
+    category.sentBytes += entry.sentBytes;
+    if (entry.status === 200) {
+      category.status200 += 1;
+    } else if (entry.status === 304) {
+      category.status304 += 1;
+    }
+    category.encodings[entry.encoding] = (category.encodings[entry.encoding] ?? 0) + 1;
+    encodings[entry.encoding] = (encodings[entry.encoding] ?? 0) + 1;
+  }
+  return {
+    requests: entries.length,
+    status200: entries.filter((entry) => entry.status === 200).length,
+    status304: entries.filter((entry) => entry.status === 304).length,
+    uncompressedBytes: entries.reduce((sum, entry) => sum + entry.uncompressedBytes, 0),
+    uncompressedResponseBytes: entries.filter((entry) => entry.status === 200).reduce((sum, entry) => sum + entry.uncompressedBytes, 0),
+    revalidatedUncompressedBytes: entries.filter((entry) => entry.status === 304).reduce((sum, entry) => sum + entry.uncompressedBytes, 0),
+    sentBytes: entries.reduce((sum, entry) => sum + entry.sentBytes, 0),
+    encodings,
+    acceptEncodings,
+    categories
+  };
+}
+
+function summarizeNullable(values) {
+  return values.length === 0 ? null : summarize(values);
+}
+
+function aggregateNetworkPhase(samples, phase) {
+  const summaries = samples.map((sample) => sample[phase].networkSummary);
+  const scalar = (name) => summarize(summaries.map((summary) => summary[name]));
+  const categoryNames = [...new Set(summaries.flatMap((summary) => Object.keys(summary.categories)))].sort();
+  const categories = {};
+  for (const category of categoryNames) {
+    const rows = summaries.map((summary) => summary.categories[category]).filter((row) => row !== undefined);
+    categories[category] = {
+      requests: summarize(rows.map((row) => row.requests)),
+      status200: summarize(rows.map((row) => row.status200)),
+      status304: summarize(rows.map((row) => row.status304)),
+      uncompressedBytes: summarize(rows.map((row) => row.uncompressedBytes)),
+      sentBytes: summarize(rows.map((row) => row.sentBytes))
+    };
+  }
+  return {
+    requests: scalar('requests'),
+    status200: scalar('status200'),
+    status304: scalar('status304'),
+    uncompressedBytes: scalar('uncompressedBytes'),
+    uncompressedResponseBytes: scalar('uncompressedResponseBytes'),
+    revalidatedUncompressedBytes: scalar('revalidatedUncompressedBytes'),
+    sentBytes: scalar('sentBytes'),
+    acceptEncodings: [...new Set(summaries.flatMap((summary) => summary.acceptEncodings))],
+    categories
+  };
+}
+
+async function launchPersistentBrowser(browserType) {
+  const profileDir = await mkdtemp(path.join(os.tmpdir(), 'gin-startup-profile-'));
+  const launchStarted = performance.now();
+  try {
+    const context = await browserType.launchPersistentContext(profileDir, { headless: true });
+    const browserLaunchMs = performance.now() - launchStarted;
+    return {
+      context,
+      profileDir,
+      browserLaunchMs,
+      browserVersion: context.browser()?.version() ?? 'unknown',
+      cleanup: async () => {
+        await context.close();
+        await rm(profileDir, { recursive: true, force: true });
+      }
+    };
+  } catch (error) {
+    await rm(profileDir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+async function evaluateColdUse(page, definition, usePreheat) {
+  return page.evaluate(async ({ caseDefinition, preheat }) => globalThis.ginBenchmark.coldUse(caseDefinition, preheat), {
+    caseDefinition: definition,
+    preheat: usePreheat
+  });
+}
+
+async function measureCacheSample(browserType, serverHandle, definition, experiment, iteration) {
+  const baseline = scanPlaywrightProcesses();
+  const launched = await launchPersistentBrowser(browserType);
+  try {
+    const page = launched.context.pages()[0] ?? (await launched.context.newPage());
+    const firstMark = serverHandle.markLog();
+    const firstNavigationStarted = performance.now();
+    await page.goto(serverHandle.url, { waitUntil: 'load' });
+    const firstNavigationMs = performance.now() - firstNavigationStarted;
+    await waitBenchmarkApi(page);
+    const firstUse = await evaluateColdUse(page, definition, false);
+    const firstEntries = serverHandle.logSince(firstMark);
+
+    const secondMark = serverHandle.markLog();
+    const secondNavigationStarted = performance.now();
+    if (experiment === 'navigation') {
+      await page.goto(serverHandle.url, { waitUntil: 'load' });
+    } else {
+      await page.reload({ waitUntil: 'load' });
+    }
+    const secondNavigationMs = performance.now() - secondNavigationStarted;
+    await waitBenchmarkApi(page);
+    const secondUse = await evaluateColdUse(page, definition, false);
+    const secondEntries = serverHandle.logSince(secondMark);
+
+    return {
+      iteration,
+      experiment,
+      browserLaunchMs: launched.browserLaunchMs,
+      first: {
+        navigationMs: firstNavigationMs,
+        use: firstUse,
+        networkSummary: summarizeNetworkEntries(firstEntries),
+        networkEntries: firstEntries
+      },
+      second: {
+        navigationMs: secondNavigationMs,
+        use: secondUse,
+        networkSummary: summarizeNetworkEntries(secondEntries),
+        networkEntries: secondEntries
+      },
+      osMemoryAfterSecondUse: browserMemorySince(baseline)
+    };
+  } finally {
+    await launched.cleanup();
+  }
+}
+
+function aggregateCacheSamples(samples) {
+  return {
+    sampleCount: samples.length,
+    first: aggregateNetworkPhase(samples, 'first'),
+    second: aggregateNetworkPhase(samples, 'second'),
+    firstUseMs: summarize(samples.map((sample) => sample.first.use.totalFirstUseMs)),
+    secondUseMs: summarize(samples.map((sample) => sample.second.use.totalFirstUseMs)),
+    firstNavigationMs: summarize(samples.map((sample) => sample.first.navigationMs)),
+    secondNavigationMs: summarize(samples.map((sample) => sample.second.navigationMs))
+  };
+}
+
+async function measureCacheBrowser(browserType, serverProfiles, definition) {
+  const result = {};
+  const specs = [
+    ['identity-no-store', serverProfiles.identityNoStore, QUICK ? 1 : IDENTITY_CACHE_REPEATS],
+    ['compressed-no-store', serverProfiles.compressedNoStore, QUICK ? 1 : CACHE_REPEATS],
+    ['compressed-immutable-hash', serverProfiles.compressedImmutableHash, QUICK ? 1 : CACHE_REPEATS]
+  ];
+  for (const [profileName, serverHandle, repeats] of specs) {
+    result[profileName] = {};
+    for (const experiment of ['navigation', 'reload']) {
+      const samples = [];
+      for (let iteration = 0; iteration < repeats; iteration += 1) {
+        samples.push(await measureCacheSample(browserType, serverHandle, definition, experiment, iteration));
+      }
+      result[profileName][experiment] = {
+        repeats,
+        samples,
+        aggregate: aggregateCacheSamples(samples)
+      };
+    }
+  }
+  return result;
+}
+
+async function measureColdStartsPersistent(browserType, url, definition, count, usePreheat) {
+  const samples = [];
+  let version = 'unknown';
+  for (let iteration = 0; iteration < count; iteration += 1) {
+    const baseline = scanPlaywrightProcesses();
+    const launched = await launchPersistentBrowser(browserType);
+    version = launched.browserVersion;
+    try {
+      const page = launched.context.pages()[0] ?? (await launched.context.newPage());
+      const navigationStarted = performance.now();
+      await page.goto(url, { waitUntil: 'load' });
+      const navigationMs = performance.now() - navigationStarted;
+      await waitBenchmarkApi(page);
+      const firstUse = await evaluateColdUse(page, definition, usePreheat);
+      samples.push({
+        iteration,
+        browserLaunchMs: launched.browserLaunchMs,
+        navigationMs,
+        ...firstUse,
+        approximateEndToEndMs:
+          launched.browserLaunchMs + navigationMs + (usePreheat ? firstUse.totalIncludingPreheatMs : firstUse.totalFirstUseMs),
+        osMemoryAfterFirstUse: browserMemorySince(baseline)
+      });
+    } finally {
+      await launched.cleanup();
+    }
+  }
+  return { browserVersion: version, samples };
+}
+
+function summarizeColdMemory(samples) {
+  const rss = samples.map((sample) => sample.osMemoryAfterFirstUse.totalRssKb);
+  const pssValues = samples.map((sample) => sample.osMemoryAfterFirstUse.totalPssKb).filter((value) => value !== null);
+  return {
+    afterFirstUseRssKb: summarize(rss),
+    afterFirstUsePssKb: pssValues.length === samples.length ? summarize(pssValues) : null,
+    jsHeapAfterUseBytes: summarizeNullable(
+      samples.map((sample) => sample.memoryAfter.usedJSHeapSize).filter((value) => value !== undefined)
+    )
+  };
+}
+
+async function probePersistentBrowser(browserType) {
+  const launched = await launchPersistentBrowser(browserType);
+  const version = launched.browserVersion;
+  await launched.cleanup();
+  return version;
+}
+
+function errorText(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function measureStartupBrowser(browserType, serverProfiles, coldCase) {
+  try {
+    const browserVersion = await probePersistentBrowser(browserType);
+    const cache = await measureCacheBrowser(browserType, serverProfiles, coldCase);
+    const coldWithoutPreheat = await measureColdStartsPersistent(
+      browserType,
+      serverProfiles.compressedImmutableHash.url,
+      coldCase,
+      QUICK ? 1 : COLD_STARTS,
+      false
+    );
+    const coldWithPreheat = await measureColdStartsPersistent(
+      browserType,
+      serverProfiles.compressedImmutableHash.url,
+      coldCase,
+      QUICK ? 1 : COLD_STARTS,
+      true
+    );
+    return {
+      browserVersion,
+      cache,
+      cold: {
+        withoutPreheat: {
+          samples: coldWithoutPreheat.samples,
+          summary: summarizeCold(coldWithoutPreheat),
+          memory: summarizeColdMemory(coldWithoutPreheat.samples)
+        },
+        withPreheat: {
+          samples: coldWithPreheat.samples,
+          summary: summarizeCold(coldWithPreheat),
+          memory: summarizeColdMemory(coldWithPreheat.samples)
+        }
+      }
+    };
+  } catch (error) {
+    return {
+      browserVersion: 'NOT TESTED',
+      launchError: errorText(error),
+      cache: null,
+      cold: null
+    };
+  }
+}
+
+function markdownBytes(value) {
+  return value === null || value === undefined ? 'NOT MEASURED' : Math.round(value).toLocaleString('en-US');
+}
+
+function makeStartupAuditMarkdown(data) {
+  const lines = [];
+  lines.push('# Gin startup and weight audit');
+  lines.push('');
+  lines.push(`- Date: ${data.createdAt}`);
+  lines.push(`- Commit: \`${data.git.commit}\`${data.git.dirty ? ' (working tree dirty when run)' : ''}`);
+  lines.push(`- Branch: \`${data.git.branch}\``);
+  lines.push(
+    `- System: ${data.environment.platform}; CPU: ${data.environment.cpuModel}; logical cores: ${data.environment.logicalCores}; memory: ${(data.environment.totalMemoryBytes / 1024 ** 3).toFixed(1)} GiB`
+  );
+  lines.push(
+    `- Offline compression: gzip level ${data.artifactInventory.compression.gzip.level}; brotli quality ${data.artifactInventory.compression.brotli.quality}.`
+  );
+  lines.push('');
+  lines.push('## Library artifact weight');
+  lines.push('');
+  lines.push('| Component | Raw bytes | gzip bytes | brotli bytes |');
+  lines.push('|---|---:|---:|---:|');
+  for (const file of data.artifactInventory.library.files) {
+    lines.push(`| ${file.label} | ${markdownBytes(file.bytes)} | ${markdownBytes(file.gzipBytes)} | ${markdownBytes(file.brotliBytes)} |`);
+  }
+  lines.push(
+    `| Minimum total | ${markdownBytes(data.artifactInventory.library.total.bytes)} | ${markdownBytes(data.artifactInventory.library.total.gzipBytes)} | ${markdownBytes(data.artifactInventory.library.total.brotliBytes)} |`
+  );
+  lines.push('');
+  lines.push(
+    `Package dry run: ${data.artifactInventory.packageArchive.fileCount} files, ${markdownBytes(data.artifactInventory.packageArchive.sizeBytes)} compressed bytes, ${markdownBytes(data.artifactInventory.packageArchive.unpackedSizeBytes)} unpacked bytes.`
+  );
+  lines.push('');
+  lines.push('## First-load transfer by profile');
+  lines.push('');
+  lines.push('| Browser | Profile | Requests | Sent bytes median | Uncompressed response bytes median | Accepted encodings observed |');
+  lines.push('|---|---|---:|---:|---:|---|');
+  for (const [browserName, browser] of Object.entries(data.browsers)) {
+    if (browser.cache === null) {
+      lines.push(`| ${browserName} | all | NOT TESTED | NOT TESTED | NOT TESTED | NOT TESTED |`);
+      continue;
+    }
+    for (const [profileName, profile] of Object.entries(browser.cache)) {
+      const first = profile.navigation.aggregate.first;
+      lines.push(
+        `| ${browserName} | ${profileName} | ${markdownNumber(first.requests.median, 0)} | ${markdownBytes(first.sentBytes.median)} | ${markdownBytes(first.uncompressedResponseBytes.median)} | ${first.acceptEncodings.join('; ') || 'none'} |`
+      );
+    }
+  }
+  lines.push('');
+  lines.push('## Repeat-view transfer');
+  lines.push('');
+  lines.push('| Browser | Profile | Experiment | Requests median | Sent bytes median | 304 responses median |');
+  lines.push('|---|---|---|---:|---:|---:|');
+  for (const [browserName, browser] of Object.entries(data.browsers)) {
+    if (browser.cache === null) {
+      continue;
+    }
+    for (const [profileName, profile] of Object.entries(browser.cache)) {
+      for (const [experimentName, experiment] of Object.entries(profile)) {
+        const second = experiment.aggregate.second;
+        lines.push(
+          `| ${browserName} | ${profileName} | ${experimentName} | ${markdownNumber(second.requests.median, 0)} | ${markdownBytes(second.sentBytes.median)} | ${markdownNumber(second.status304.median, 0)} |`
+        );
+      }
+    }
+  }
+  lines.push('');
+  lines.push('## Cold start and preheat');
+  lines.push('');
+  lines.push(
+    '| Browser | Mode | First process ms median/p95 | Post-preheat first use ms median | Total incl. preheat ms median | End-to-end ms median |'
+  );
+  lines.push('|---|---|---:|---:|---:|---:|');
+  for (const [browserName, browser] of Object.entries(data.browsers)) {
+    if (browser.cold === null) {
+      lines.push(`| ${browserName} | both | NOT TESTED | NOT TESTED | NOT TESTED | NOT TESTED |`);
+      continue;
+    }
+    for (const [modeName, mode] of Object.entries(browser.cold)) {
+      lines.push(
+        `| ${browserName} | ${modeName} | ${markdownNumber(mode.summary.firstProcess.median)} / ${markdownNumber(mode.summary.firstProcess.p95)} | ${markdownNumber(mode.summary.totalFirstUse.median)} | ${markdownNumber(mode.summary.totalIncludingPreheat.median)} | ${markdownNumber(mode.summary.approximateEndToEnd.median)} |`
+      );
+    }
+  }
+  lines.push('');
+  lines.push('## Memory after first use');
+  lines.push('');
+  lines.push('| Browser | Mode | RSS KiB median | PSS KiB median | JS heap bytes median |');
+  lines.push('|---|---|---:|---:|---:|');
+  for (const [browserName, browser] of Object.entries(data.browsers)) {
+    if (browser.cold === null) {
+      continue;
+    }
+    for (const [modeName, mode] of Object.entries(browser.cold)) {
+      lines.push(
+        `| ${browserName} | ${modeName} | ${markdownNumber(mode.memory.afterFirstUseRssKb.median, 0)} | ${mode.memory.afterFirstUsePssKb === null ? 'NOT MEASURED' : markdownNumber(mode.memory.afterFirstUsePssKb.median, 0)} | ${mode.memory.jsHeapAfterUseBytes === null ? 'NOT TESTED' : markdownNumber(mode.memory.jsHeapAfterUseBytes.median, 0)} |`
+      );
+    }
+  }
+  lines.push('');
+  lines.push('## NOT TESTED / limits');
+  lines.push('');
+  for (const [browserName, browser] of Object.entries(data.browsers)) {
+    if (browser.launchError !== undefined) {
+      lines.push(`- ${browserName}: NOT TESTED locally. Launch error: \`${browser.launchError.split('\n')[0]}\``);
+    }
+  }
+  lines.push('- Localhost HTTP in Playwright is not a production HTTPS hosting environment.');
+  lines.push('- Operating-system caches were not cleared and memory is an approximate `/proc` RSS/PSS measurement.');
+  lines.push('- `performance.memory` does not exist in Firefox/WebKit in this configuration; JS heap there is NOT TESTED.');
+  lines.push('');
+  return `${lines.join('\n')}\n`;
+}
+
+async function runStartupAudit(fixtures, cases) {
+  const coldCase = cases.find((definition) => definition.id === 'jpeg-media');
+  const artifactInventory = await measureArtifactInventory();
+  const identityNoStore = await startServer({ cacheProfile: 'no-store', compression: false });
+  const compressedNoStore = await startServer({ cacheProfile: 'no-store', compression: true });
+  const compressedImmutableHash = await startServer({ cacheProfile: 'cacheable', compression: true });
+  const serverProfiles = { identityNoStore, compressedNoStore, compressedImmutableHash };
+  const startedAt = new Date().toISOString();
+  try {
+    const browsers = {};
+    for (const [browserName, browserType] of [
+      ['chromium', chromium],
+      ['firefox', firefox],
+      ['webkit', webkit]
+    ]) {
+      browsers[browserName] = await measureStartupBrowser(browserType, serverProfiles, coldCase);
+    }
+    const data = {
+      schema: 'gin-startup-audit-v1',
+      createdAt: startedAt,
+      finishedAt: new Date().toISOString(),
+      git: gitInfo(),
+      environment: environmentInfo(),
+      methodology: {
+        cacheRepeats: QUICK ? 1 : CACHE_REPEATS,
+        identityCacheRepeats: QUICK ? 1 : IDENTITY_CACHE_REPEATS,
+        coldStartsPerMode: QUICK ? 1 : COLD_STARTS,
+        cacheProfiles: {
+          'identity-no-store': 'identity encoding plus Cache-Control: no-store',
+          'compressed-no-store': 'negotiated brotli/gzip plus Cache-Control: no-store',
+          'compressed-immutable-hash':
+            'negotiated brotli/gzip; hashed assets immutable, non-hashed responses no-cache with ETag revalidation'
+        },
+        cacheExperiments: [
+          'first load',
+          'second normal navigation in the same persistent profile',
+          'explicit reload in a separate persistent profile'
+        ],
+        compression: compressionConfig,
+        quick: QUICK
+      },
+      fixtures: fixtures.filter((fixture) => fixture.id === 'jpeg-media'),
+      artifactInventory,
+      servers: Object.fromEntries(
+        Object.entries(serverProfiles).map(([name, handle]) => [
+          name,
+          {
+            cacheProfile: handle.cacheProfile,
+            compression: handle.compression,
+            precompressedVariants: handle.precompressedVariants
+          }
+        ])
+      ),
+      browsers
+    };
+    await mkdir(path.dirname(OUTPUT), { recursive: true });
+    await mkdir(path.dirname(MARKDOWN), { recursive: true });
+    await writeFile(OUTPUT, `${JSON.stringify(data, null, 2)}\n`);
+    await writeFile(MARKDOWN, makeStartupAuditMarkdown(data));
+    console.log(JSON.stringify({ output: OUTPUT, markdown: MARKDOWN }, null, 2));
+  } finally {
+    for (const handle of Object.values(serverProfiles)) {
+      handle.server.closeAllConnections();
+      await new Promise((resolve) => handle.server.close(resolve));
+    }
+  }
 }
 
 function rotate(values, offset) {
@@ -909,6 +1578,10 @@ async function main() {
     return;
   }
   const cases = benchmarkCases(fixtures);
+  if (STARTUP_AUDIT) {
+    await runStartupAudit(fixtures, cases);
+    return;
+  }
   const coldCase = cases.find((definition) => definition.id === 'jpeg-media');
   const { server, url } = await startServer();
   const startedAt = new Date().toISOString();
