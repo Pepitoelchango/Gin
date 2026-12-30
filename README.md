@@ -200,7 +200,7 @@ For example, a 1200 × 800 input resized to 400 × 300 produces approximately 40
 
 With only one target dimension, every fit except `fill` preserves aspect ratio from that dimension. `fill` deliberately does not scale the unspecified axis: the same 1200 × 800 input with `{ width: 400, fit: 'fill' }` becomes 400 × 800, and with only `{ height: 300 }` it becomes 1200 × 300.
 
-`position` applies to `cover` cropping and `contain` canvas placement. It defaults to `centre`; `center` is an exact alias. The CSS-like positions are `top`, `right top`, `right`, `right bottom`, `bottom`, `left bottom`, `left` and `left top`. The equivalent gravity names are `north`, `northeast`, `east`, `southeast`, `south`, `southwest`, `west` and `northwest`. Dynamic `entropy` and `attention` crops are not available in this version.
+`position` applies to `cover` cropping and `contain` canvas placement. It defaults to `centre`; `center` is an exact alias. The CSS-like positions are `top`, `right top`, `right`, `right bottom`, `bottom`, `left bottom`, `left` and `left top`. The equivalent gravity names are `north`, `northeast`, `east`, `southeast`, `south`, `southwest`, `west` and `northwest`. The dynamic `entropy` and `attention` strategies use image content to choose the `cover` crop. They only affect `cover`: sharp accepts them with other fits without changing the result, and Gin follows that behaviour; with `contain` they use centred canvas placement because they are not geometric positions. When effective animated multipage WebP output is active, `entropy`/`attention` cover is rejected explicitly because smart cropping is not multipage-aware and sharp rejects that combination. First-frame output (`animated: false` or JPEG/PNG) can use smart cropping.
 
 `background` applies to `contain` and defaults to opaque black. It accepts `{ r, g, b, alpha }` objects with alpha in the 0-1 range, CSS colour strings such as `'red'`, `'#10203080'` and `'rgba(20, 80, 160, 0.5)'`, parsed with `@img/colour` in the main thread before worker dispatch:
 
@@ -323,7 +323,7 @@ The main thread compiles the WASM module once and shares the compiled module wit
 | `preheat()` | Available | engine initialization before first operation verified |
 | Licenses in `dist` | Available | demo link verified under a subpath and package notices included |
 | npm package artifact | Available | entrypoint, declarations, pack lint and static `/lib/gin.js` processing verified |
-| `entropy`/`attention` crop | Not available | outside current scope |
+| `entropy`/`attention` crop | Available | JPEG, PNG-alpha, rotation/EXIF and non-cover behaviour compared byte-for-byte against sharp; rejected for animated multipage WebP output |
 | Rotation by arbitrary angle | Not available | outside current scope |
 | HEIC / AVIF | Not available | outside current scope |
 | JPEG XL | Not available | outside current scope |
@@ -410,7 +410,7 @@ In the verified reference case, Gin and sharp produced the same dimensions (**60
 ## Known limits
 
 - Only JPEG, PNG and WebP are supported.
-- `fit: 'inside'`, `cover`, `contain`, `fill` and `outside` are implemented; dynamic `entropy` and `attention` crops are not available.
+- `fit: 'inside'`, `cover`, `contain`, `fill` and `outside` are implemented. Dynamic `entropy` and `attention` apply only to `cover` and are rejected for animated multipage WebP output.
 - Explicit rotation is limited to 90, 180 and 270 degrees clockwise; arbitrary angles are not implemented.
 - The trimmed engine omits HEIF, AVIF, JPEG XL, SVG, TIFF, GIF and other out-of-scope codecs/helpers.
 - The WASM binary dominates initial weight.

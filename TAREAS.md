@@ -4,8 +4,7 @@ Solo se hacen las tareas de **Aprobadas**. Las **Propuestas** esperan decisión 
 
 ## Aprobadas
 
-1. **WebP animado:** preservar todos los frames al procesar o exportar animaciones; si el motor no lo permite, rechazarlas o documentar explícitamente la salida de un solo frame.
-2. **Recorte inteligente `entropy`/`attention`:** investigar `smartcrop` del motor y añadirlo solo con paridad verificable contra Sharp; si no es posible, documentar el límite exacto.
+_Sin elementos pendientes._
 
 ## Propuestas
 
