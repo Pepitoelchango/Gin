@@ -6,7 +6,7 @@ Measured source commit: `cb7f50dda3982e3f24ef56c2f93ba1f4db9fa01f` on branch `ta
 
 Machine and harness:
 
-- Linux `6.8.0-1060-aws x64`; 8 logical cores; 31.3 GiB memory. The condensed measurement extract did not include the CPU model.
+- Linux `6.8.0-1060-aws x64`; 8 logical cores; 31.3 GiB memory; CPU reported as `Intel(R) Xeon(R) Processor`.
 - Node.js `v24.15.0`; Playwright local harness.
 - Chromium `161.0.8219.4`, Firefox `162.0.1` and WebKit `27.2` completed the same full audit.
 
@@ -100,7 +100,7 @@ Compressed no-store first-load composition by category:
 
 WebKit's smaller reduction is expected in this local HTTP run because it negotiated gzip rather than Brotli. Chromium and Firefox negotiated Brotli. The fixture is the one identity response in the compressed profiles.
 
-In Chromium and Firefox, compressed no-store first loads requested the same worker bundle 9 times. Immutable hashed assets reduced that to 1 request, so first-load body bytes fell from 1,610,403 to 1,392,227: 8 fewer requests and 218,176 fewer bytes (13.5%). In WebKit, compressed no-store requested the worker bundle 2 times and immutable reduced that to 1 request, so body bytes fell from 1,723,901 to 1,692,481: 1 fewer request and 31,420 fewer bytes (1.8%).
+In Chromium and Firefox, compressed no-store first loads requested the same worker bundle 9 times. Immutable hashed assets reduced that to 1 request, so first-load body bytes fell from 1,610,403 to 1,392,227: 8 fewer requests and 218,176 fewer bytes (13.5%). In WebKit, compressed no-store requested the worker bundle 2 times and immutable reduced that to 1 request, so body bytes fell from 1,723,901 to 1,692,481: 1 fewer request and 31,420 fewer bytes (1.8%). These repetition counts are specific to the measured browser, engine and 8-core machine and should not be generalized; the exact internal attribution to pthread behavior was not instrumented separately.
 
 The repeated worker URL was exactly `/assets/worker-CHjHMZml.js?gin-instance=1` in these samples. The query parameter did not make the repeated first-page pthread requests distinct because they all used instance 1. Across separate page navigations the module state and counter also reset, so the first worker again used instance 1 and could be reused under the immutable policy. This audit did not measure later same-page worker recreations with larger instance numbers; their cache behavior remains a separate question.
 
@@ -130,6 +130,8 @@ Medians for the second view in the same persistent profile. Body bytes exclude r
 | WebKit | compressed + immutable hash | explicit reload | 2 | 313 | 1 |
 
 In Chromium and Firefox, the immutable hashed worker/WASM/entry chunks produced no second-view network requests. Only the non-hashed document and fixture were revalidated, one 304 each, with zero response-body bytes. In WebKit, the immutable profile also left 2 requests, but the document returned 200 with a 313-byte gzip body and only the fixture returned 304. Normal navigation and explicit reload had identical byte/request medians in each browser in this experiment; that is a local Playwright result, not a guarantee for every browser or reload mode.
+
+In WebKit no-store second views, the server did not record a new download of the `gin-*.js` chunk, unlike Chromium and Firefox. This was an observed browser/automation behavior; the audit did not determine its cause.
 
 Compared with compressed no-store repeat views, immutable caching reduced response-body transfer from 1,610,403 to 0 bytes in Chromium and Firefox, and from 1,710,477 to 313 bytes in WebKit.
 
