@@ -1,0 +1,17 @@
+name: actions-smoke
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  linux-standard-runner:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Verify standard Linux runner starts
+        run: |
+          echo "GitHub Actions standard Linux runner started successfully"
+          uname -a
+          node --version
