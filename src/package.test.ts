@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
@@ -35,10 +36,43 @@ describe('npm package publication metadata', () => {
         './docs/INTEGRATION.md',
         './engine/README.md',
         './engine/versions.json',
+        './engine/vips-es6.js',
         './engine/wasm-vips-trim.patch',
+        './engine/patches',
         './scripts/build-engine.sh'
       ])
     );
+  });
+
+  it('keeps immutable vendored engine inputs and strict output hashes coherent', () => {
+    const versions = JSON.parse(readFileSync(new URL('../engine/versions.json', import.meta.url), 'utf8')) as {
+      mozjpeg?: string;
+    };
+    const versionsBytes = readFileSync(new URL('../engine/versions.json', import.meta.url));
+    const trimPatch = readFileSync(new URL('../engine/wasm-vips-trim.patch', import.meta.url), 'utf8');
+    const buildScript = readFileSync(new URL('../scripts/build-engine.sh', import.meta.url), 'utf8');
+    const sums = readFileSync(new URL('../engine/patches/SHA256SUMS', import.meta.url), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => line.split(/\s+/));
+
+    expect(versions.mozjpeg).toBe('08265790774cd0714832c9e675522acbe5581437');
+    expect(createHash('sha256').update(versionsBytes).digest('hex')).toBe(
+      'b980ce3aa30591307f477ace217f28346f7639633e5f6c4536db6b92ae9f301a'
+    );
+    expect(sums).toHaveLength(4);
+    for (const [expectedHash, fileName] of sums) {
+      const bytes = readFileSync(new URL(`../engine/patches/${fileName}`, import.meta.url));
+      expect(createHash('sha256').update(bytes).digest('hex')).toBe(expectedHash);
+    }
+    expect(trimPatch).toContain('docker.io/emscripten/emsdk:7.0.1@sha256:73aece2e0ab748487945ad117b79fc4d277e9f656e54fc800a9b1a0a6562715b');
+    expect(trimPatch).toContain('VERSION_MOZJPEG=08265790774cd0714832c9e675522acbe5581437');
+    expect(trimPatch).toContain('emscripten-7.0.1-wasm-vips.patch');
+    expect(trimPatch).toContain('glib-2.91.0-wasm-vips.patch');
+    expect(trimPatch).toContain('libvips-8.19.0-wasm-vips.patch');
+    expect(trimPatch).toContain('libjpeg-turbo-a60fb467fc7601b008741d42e98268c8a7bcb5b4.patch');
+    expect(buildScript).toContain('sha256sum --check SHA256SUMS');
+    expect(buildScript).toContain('b980ce3aa30591307f477ace217f28346f7639633e5f6c4536db6b92ae9f301a');
   });
 });
 

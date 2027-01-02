@@ -12,7 +12,7 @@ dist/lib/assets/worker-<hash>.js
 dist/lib/assets/vips-<hash>.wasm
 ```
 
-The hashed worker and WASM files are runtime requirements. There is intentionally no separate runtime `vips-es6` glue asset: production pthreads use the self-contained worker bundle. Do not delete files from `dist/lib/assets` even if a first page load does not request all of them immediately.
+The hashed worker and WASM files are runtime requirements. There is intentionally no separate runtime `vips-es6` glue asset: production pthreads use the self-contained worker bundle. The package can include `engine/vips-es6.js` as exact build-correspondence source, but it is not a runtime asset to deploy beside `dist/lib`. Do not delete files from `dist/lib/assets` even if a first page load does not request all of them immediately.
 
 License texts and notices in `licenses/` and `THIRD_PARTY_NOTICES.md` are also part of the distributed package. Applications that redistribute Gin should expose or copy those notices.
 

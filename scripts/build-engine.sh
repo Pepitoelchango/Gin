@@ -19,6 +19,14 @@ git reset --hard "$COMMIT"
 git clean -fdx
 git apply "$ROOT/engine/wasm-vips-trim.patch"
 
+(
+  cd "$ROOT/engine/patches"
+  sha256sum --check SHA256SUMS
+)
+rm -rf "$WORK_DIR/gin-patches"
+mkdir -p "$WORK_DIR/gin-patches"
+cp "$ROOT/engine/patches/"*.patch "$WORK_DIR/gin-patches/"
+
 docker build -t "$IMAGE" .
 docker run --rm -v "$WORK_DIR:/src" "$IMAGE" ./build.sh \
   --disable-uhdr --disable-jxl --disable-avif --disable-svg --disable-modules
@@ -31,7 +39,7 @@ cd "$ROOT"
 sha256sum --check <<'HASHES'
 3a83a56959d6bcaefe52f4d255ca010298c8378e7961c14688a4a379ccd3dc4a  engine/vips.wasm
 1b9b735ab83c78d1f043daae5f5d002d1aabcdeb5e79637b860b570e730f4408  engine/vips-es6.js
-abeb0b8445a5d0c804cb3a55cae710ac70bbf7a484abc7f430e3d2b0e8ca24a5  engine/versions.json
+b980ce3aa30591307f477ace217f28346f7639633e5f6c4536db6b92ae9f301a  engine/versions.json
 HASHES
 
 echo "Engine rebuilt and verified in engine/."

@@ -44,7 +44,7 @@ Trusted publishing cannot be configured before the package exists in npm, and `n
    npm run test:e2e
    ```
 
-   Inspect the dry-run tarball contents before continuing. It must contain `dist/lib`, `docs/INTEGRATION.md`, license files, third-party notices, `README.md`, `LICENSE`, and the WASM source/build correspondence inputs `engine/README.md`, `engine/versions.json`, `engine/wasm-vips-trim.patch` and `scripts/build-engine.sh`.
+   Inspect the dry-run tarball contents before continuing. It must contain `dist/lib`, `docs/INTEGRATION.md`, license files, third-party notices, `README.md`, `LICENSE`, and the WASM source/build correspondence inputs `engine/README.md`, `engine/versions.json`, `engine/vips-es6.js`, `engine/wasm-vips-trim.patch`, `engine/patches/` and `scripts/build-engine.sh`.
 
 3. Only when the owner intentionally decides to publish, run:
 
@@ -114,10 +114,12 @@ The npm package intentionally includes these source/build correspondence inputs:
 
 - `engine/README.md`
 - `engine/versions.json`
+- `engine/vips-es6.js`
 - `engine/wasm-vips-trim.patch`
+- `engine/patches/`
 - `scripts/build-engine.sh`
 
-They identify the exact trimmed engine lineage without duplicating the large WASM binary or engine glue already present in `dist/lib/assets` and `dist/lib`. Together with the immutable protected post-approval tag, they let a consumer trace the tarball back to the exact public source/build inputs.
+They identify the exact trimmed engine lineage. The large WASM binary is not duplicated at `engine/vips.wasm` because the packaged `dist/lib/assets/vips-<hash>.wasm` is byte-identical to it; the exact source glue is included because production contains only a transformed/minified derivative inside the worker bundle. These inputs do not make the npm package a complete source distribution of Gin. Together with the immutable protected post-approval tag, they let a consumer trace the tarball back to the exact public source/build inputs.
 
 ## Optional hardening after trusted publishing is verified
 

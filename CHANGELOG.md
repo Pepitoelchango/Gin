@@ -6,7 +6,7 @@ Initial npm-ready package preparation. This version is prepared for publication 
 
 ### Included capabilities
 
-- Browser-only ESM library artifact with complete public TypeScript declarations, consumer integration guide, worker/WASM assets, license files and third-party notices.
+- Browser-only ESM library artifact with complete public TypeScript declarations, consumer integration guide, worker/WASM assets, license files, third-party notices and pinned/vendored engine build-correspondence inputs.
 - JPEG, PNG and WebP decoding and encoding in Web Workers through the trimmed wasm-vips/libvips engine.
 - Metadata inspection and full-decode validation with configurable input and output pixel limits plus stable `GinError` codes.
 - Automatic EXIF orientation and explicit 90/180/270-degree rotation with sharp-compatible chain ordering.

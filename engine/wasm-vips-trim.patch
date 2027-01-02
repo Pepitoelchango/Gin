@@ -1,5 +1,27 @@
+diff --git a/Dockerfile b/Dockerfile
+index cee9f3e..4d749c5 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -1,5 +1,5 @@
+ # https://github.com/emscripten-core/emsdk
+-FROM docker.io/emscripten/emsdk:7.0.1
++FROM docker.io/emscripten/emsdk:7.0.1@sha256:73aece2e0ab748487945ad117b79fc4d277e9f656e54fc800a9b1a0a6562715b
+ 
+ # Path settings
+ ENV \
+@@ -21,8 +21,9 @@ RUN \
+   pipx install meson
+ 
+ # Emscripten patches
++COPY gin-patches /gin-patches
+ RUN \
+-  curl -Ls https://github.com/emscripten-core/emscripten/compare/7.0.1...kleisauke:wasm-vips-7.0.1.patch | patch -p1 -d $EMSDK/upstream/emscripten && \
++  patch -p1 -d $EMSDK/upstream/emscripten < /gin-patches/emscripten-7.0.1-wasm-vips.patch && \
+   emcc --clear-cache && embuilder build sysroot --force
+ 
+ # Rust
 diff --git a/build.sh b/build.sh
-index 93a829c..342df6a 100755
+index 93a829c..bc162fe 100755
 --- a/build.sh
 +++ b/build.sh
 @@ -56,6 +56,11 @@ LIBVIPS_CPP=false
@@ -14,6 +36,15 @@ index 93a829c..342df6a 100755
  # Parse arguments
  while [ $# -gt 0 ]; do
    case $1 in
+@@ -148,7 +153,7 @@ VERSION_EXIF=0.6.26         # https://github.com/libexif/libexif
+ VERSION_LCMS2=2.20          # https://github.com/mm2/Little-CMS
+ VERSION_HWY=1.4.0           # https://github.com/google/highway
+ VERSION_BROTLI=1.2.1        # https://github.com/google/brotli
+-VERSION_MOZJPEG=0826579     # https://github.com/mozilla/mozjpeg
++VERSION_MOZJPEG=08265790774cd0714832c9e675522acbe5581437 # https://github.com/mozilla/mozjpeg
+ VERSION_UHDR=2.0.2          # https://github.com/google/libultrahdr
+ VERSION_JXL=0.13.0          # https://github.com/libjxl/libjxl
+ VERSION_PNG=1.6.59          # https://github.com/pnggroup/libpng
 @@ -167,7 +172,7 @@ VERSION_EMSCRIPTEN="$(emcc -dumpversion)"
  ( printf "{\n"; \
    [ -n "$DISABLE_AVIF" ] || printf "  \"aom\": \"${VERSION_AOM}\",\n"; \
@@ -39,6 +70,24 @@ index 93a829c..342df6a 100755
    [ -n "$DISABLE_UHDR" ] || printf "  \"uhdr\": \"${VERSION_UHDR}\",\n"; \
    printf "  \"vips\": \"${VERSION_VIPS}\",\n"; \
    printf "  \"webp\": \"${VERSION_WEBP}\",\n"; \
+@@ -244,7 +249,7 @@ node --version
+   curl -Lks https://download.gnome.org/sources/glib/$(without_patch $VERSION_GLIB)/glib-$VERSION_GLIB.tar.xz | tar xJC $DEPS/glib --strip-components=1
+   cd $DEPS/glib
+   # https://gitlab.gnome.org/GNOME/glib/-/issues/3596
+-  curl -Ls https://github.com/GNOME/glib/compare/$VERSION_GLIB...kleisauke:wasm-vips-$VERSION_GLIB.patch | patch -p1
++  patch -p1 < /gin-patches/glib-2.91.0-wasm-vips.patch
+   meson setup _build --prefix=$TARGET $MESON_ARGS --default-library=static --buildtype=release \
+     --force-fallback-for=gvdb -Dintrospection=disabled -Dselinux=disabled -Dxattr=false -Dlibmount=disabled -Dsysprof=disabled -Dnls=disabled \
+     -Dglib_debug=disabled -Dtests=false -Dglib_assert=false -Dglib_checks=false
+@@ -312,7 +317,7 @@ node --version
+   curl -Ls https://github.com/mozilla/mozjpeg/archive/$VERSION_MOZJPEG.tar.gz | tar xzC $DEPS/jpeg --strip-components=1
+   cd $DEPS/jpeg
+   # TODO(kleisauke): Discuss this patch upstream
+-  curl -Ls https://github.com/kleisauke/libjpeg-turbo/commit/a60fb467fc7601b008741d42e98268c8a7bcb5b4.patch | patch -p1
++  patch -p1 < /gin-patches/libjpeg-turbo-a60fb467fc7601b008741d42e98268c8a7bcb5b4.patch
+   # Use libjpeg-turbo behaviour by default
+   sed -i 's/JCP_MAX_COMPRESSION/JCP_FASTEST/' jcapimin.c
+   # Compile without SIMD support, see: https://github.com/libjpeg-turbo/libjpeg-turbo/issues/250
 @@ -370,7 +375,7 @@ node --version
    make install dist_man_MANS=
  )
@@ -66,6 +115,15 @@ index 93a829c..342df6a 100755
    stage "Compiling tiff"
    mkdir $DEPS/tiff
    curl -Ls https://gitlab.com/libtiff/libtiff/-/archive/v$VERSION_TIFF/libtiff-v$VERSION_TIFF.tar.gz | tar xzC $DEPS/tiff --strip-components=1
+@@ -482,7 +487,7 @@ node --version
+   curl -Ls https://github.com/libvips/libvips/releases/download/v$VERSION_VIPS/vips-$VERSION_VIPS.tar.xz | tar xJC $DEPS/vips --strip-components=1
+   cd $DEPS/vips
+   # Emscripten specific patches
+-  curl -Ls https://github.com/libvips/libvips/compare/v$VERSION_VIPS...kleisauke:wasm-vips-8.19.patch | patch -p1
++  patch -p1 < /gin-patches/libvips-8.19.0-wasm-vips.patch
+   meson setup _build --prefix=$TARGET $MESON_ARGS --default-library=static --buildtype=release \
+     -Dexamples=false -Dman=false -Dpo=false -Dtests=false -Dtools=false -Dcplusplus=$LIBVIPS_CPP \
+     -Dauto_features=enabled -Dintrospection=disabled ${DISABLE_MODULES:+-Dmodules=disabled} \
 @@ -491,6 +496,8 @@ node --version
      -Dmatio=disabled -Dnifti=disabled -Dopenexr=disabled -Dopenjpeg=disabled -Dopenslide=disabled \
      -Dpangocairo=disabled -Dpdfium=disabled -Dpoppler=disabled -Draw=disabled \

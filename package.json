@@ -66,7 +66,9 @@
     "./THIRD_PARTY_NOTICES.md",
     "./engine/README.md",
     "./engine/versions.json",
+    "./engine/vips-es6.js",
     "./engine/wasm-vips-trim.patch",
+    "./engine/patches",
     "./scripts/build-engine.sh"
   ],
   "sideEffects": false
