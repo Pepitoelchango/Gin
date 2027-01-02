@@ -37,6 +37,8 @@ export interface GinOptions {
   /** Legacy alias for limitInputPixels. */
   maxPixels?: number;
   limitInputPixels?: number | false;
+  /** Maximum raster pixels produced by an output pipeline, counting every preserved animation frame. Set false to disable it. */
+  limitOutputPixels?: number | false;
   timeoutMs?: number;
   signal?: AbortSignal;
   onProgress?: (progress: GinProgress) => void;
@@ -115,6 +117,8 @@ export interface ProcessImageOptions {
   format?: OutputFormat;
   quality?: number;
   limitInputPixels?: number | false;
+  /** Maximum raster pixels produced by an output pipeline, counting every preserved animation frame. Set false to disable it. */
+  limitOutputPixels?: number | false;
   timeoutMs?: number;
   signal?: AbortSignal;
   onProgress?: (progress: GinProgress) => void;
@@ -132,6 +136,7 @@ export interface ProcessBatchOptions extends ProcessImageOptions {
 }
 
 const DEFAULT_LIMIT_INPUT_PIXELS = 40_000_000;
+const DEFAULT_LIMIT_OUTPUT_PIXELS = 40_000_000;
 const DEFAULT_TIMEOUT_MS = 10_000;
 const mimeTypes: Record<OutputFormat, string> = {
   jpeg: 'image/jpeg',
@@ -142,6 +147,8 @@ const mimeTypes: Record<OutputFormat, string> = {
 interface PendingJob {
   request: WorkerRequest;
   timeoutMs: number;
+  startedAt: number;
+  queueTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
   signal?: AbortSignal;
   onProgress?: (progress: GinProgress) => void;
   resolve: (response: WorkerSuccess) => void;
@@ -228,6 +235,40 @@ function workerIdleMs(): number {
 
 function workerFailureToError(failure: WorkerFailure): GinError {
   return new GinError(failure.code, failure.message);
+}
+
+function operationTimeoutError(timeoutMs: number, active: boolean): GinError {
+  if (active) {
+    return new GinError('GIN_TIMEOUT', `The operation exceeded the maximum time of ${timeoutMs} ms; the worker was terminated.`);
+  }
+  return new GinError('GIN_TIMEOUT', `The operation exceeded the maximum time of ${timeoutMs} ms before it could start.`);
+}
+
+function remainingTimeoutMs(startedAt: number, timeoutMs: number): number {
+  return timeoutMs - (Date.now() - startedAt);
+}
+
+function clearQueuedJobTimer(job: PendingJob): void {
+  if (job.queueTimer !== undefined) {
+    globalThis.clearTimeout(job.queueTimer);
+    job.queueTimer = undefined;
+  }
+}
+
+function rejectPendingJob(job: PendingJob, error: GinError): boolean {
+  const pendingIndex = pendingJobs.indexOf(job);
+  if (pendingIndex === -1) {
+    return false;
+  }
+  pendingJobs.splice(pendingIndex, 1);
+  clearQueuedJobTimer(job);
+  job.reject(error);
+  return true;
+}
+
+function workerConstructionError(error: unknown): GinError {
+  const detail = error instanceof Error && error.message.trim().length > 0 ? error.message : 'browser constructor failure';
+  return new GinError('GIN_ENGINE', `The Gin worker could not be created: ${detail}`);
 }
 
 function removePoolWorker(slot: PoolWorker): void {
@@ -330,6 +371,13 @@ function createPoolWorker(): PoolWorker {
 }
 
 function startJob(slot: PoolWorker, job: PendingJob): void {
+  clearQueuedJobTimer(job);
+  const remainingMs = remainingTimeoutMs(job.startedAt, job.timeoutMs);
+  if (remainingMs <= 0) {
+    job.reject(operationTimeoutError(job.timeoutMs, false));
+    dispatchJobs();
+    return;
+  }
   slot.busy = true;
   if (
     job.request.kind !== 'warm' &&
@@ -341,11 +389,10 @@ function startJob(slot: PoolWorker, job: PendingJob): void {
     slot.replacementPromise = createWarmReplacement();
   }
   const timer = globalThis.setTimeout(() => {
-    failAndRemoveWorker(
-      slot,
-      new GinError('GIN_TIMEOUT', `The operation exceeded the maximum time of ${job.timeoutMs} ms; the worker was terminated.`)
-    );
-  }, job.timeoutMs);
+    if (slot.current?.job === job) {
+      failAndRemoveWorker(slot, operationTimeoutError(job.timeoutMs, true));
+    }
+  }, remainingMs);
   slot.current = { job, timer };
   try {
     if (slot.moduleSent) {
@@ -363,7 +410,12 @@ function workerIsIdle(slot: PoolWorker): boolean {
 }
 
 async function startWarmReplacement(): Promise<void> {
-  const slot = createPoolWorker();
+  let slot: PoolWorker;
+  try {
+    slot = createPoolWorker();
+  } catch {
+    return;
+  }
   slot.initializing = true;
   try {
     const wasmModule = await compileEngineModule().catch(() => null);
@@ -372,13 +424,16 @@ async function startWarmReplacement(): Promise<void> {
       kind: 'warm',
       bytes: new Uint8Array(0),
       wasmModule,
-      limitInputPixels: null
+      limitInputPixels: null,
+      limitOutputPixels: null
     };
     nextId += 1;
     await new Promise<void>((resolve, reject) => {
       const job: PendingJob = {
         request,
         timeoutMs: DEFAULT_TIMEOUT_MS,
+        startedAt: Date.now(),
+        queueTimer: undefined,
         resolve: () => resolve(),
         reject
       };
@@ -484,7 +539,26 @@ function dispatchJobs(): void {
   while (pendingJobs.length > 0) {
     let slot = workerPool.find(workerIsIdle);
     if (slot === undefined && workerPool.length + (recycleInProgress ? 1 : 0) < poolLimit()) {
-      slot = createPoolWorker();
+      try {
+        slot = createPoolWorker();
+      } catch (error) {
+        const failure = workerConstructionError(error);
+        const job = pendingJobs.shift();
+        if (job !== undefined) {
+          clearQueuedJobTimer(job);
+          job.reject(failure);
+        }
+        if (workerPool.length === 0) {
+          while (pendingJobs.length > 0) {
+            const queuedJob = pendingJobs.shift();
+            if (queuedJob !== undefined) {
+              clearQueuedJobTimer(queuedJob);
+              queuedJob.reject(failure);
+            }
+          }
+        }
+        break;
+      }
     }
     if (slot === undefined) {
       break;
@@ -524,6 +598,61 @@ function compileEngineModule(): Promise<WebAssembly.Module> {
   return engineModulePromise;
 }
 
+async function awaitWithOperationDeadline<T>(
+  work: Promise<T>,
+  startedAt: number,
+  timeoutMs: number,
+  signal: AbortSignal | undefined
+): Promise<T> {
+  throwIfAborted(signal);
+  const remainingMs = remainingTimeoutMs(startedAt, timeoutMs);
+  if (remainingMs <= 0) {
+    throw operationTimeoutError(timeoutMs, false);
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = (): void => {
+      globalThis.clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const finish = (callback: () => void): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      callback();
+    };
+    const onAbort = (): void => {
+      finish(() => reject(cancellationError()));
+    };
+    const timer = globalThis.setTimeout(() => {
+      finish(() => reject(operationTimeoutError(timeoutMs, false)));
+    }, remainingMs);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    work.then(
+      (value) => finish(() => resolve(value)),
+      (error: unknown) => finish(() => reject(error))
+    );
+  });
+}
+
+async function compileEngineModuleForOperation(
+  startedAt: number,
+  timeoutMs: number,
+  signal: AbortSignal | undefined
+): Promise<WebAssembly.Module | null> {
+  return awaitWithOperationDeadline(
+    compileEngineModule().then(
+      (wasmModule) => wasmModule,
+      () => null
+    ),
+    startedAt,
+    timeoutMs,
+    signal
+  );
+}
+
 function cancellationError(): GinError {
   return new GinError('GIN_CANCELLED', 'The operation was canceled.');
 }
@@ -546,17 +675,21 @@ async function executeInWorker(
   request: WorkerRequest,
   timeoutMs: number,
   signal?: AbortSignal,
-  onProgress?: (progress: GinProgress) => void
+  onProgress?: (progress: GinProgress) => void,
+  startedAt = Date.now()
 ): Promise<WorkerSuccess> {
   throwIfAborted(signal);
-  request.wasmModule = await compileEngineModule().catch(() => null);
+  request.wasmModule = await compileEngineModuleForOperation(startedAt, timeoutMs, signal);
   throwIfAborted(signal);
+  if (remainingTimeoutMs(startedAt, timeoutMs) <= 0) {
+    throw operationTimeoutError(timeoutMs, false);
+  }
   return new Promise<WorkerSuccess>((resolve, reject) => {
     if (idleTimer !== undefined) {
       globalThis.clearTimeout(idleTimer);
       idleTimer = undefined;
     }
-    const job: PendingJob = { request, timeoutMs, resolve, reject };
+    const job: PendingJob = { request, timeoutMs, startedAt, queueTimer: undefined, resolve, reject };
     if (signal !== undefined) {
       job.signal = signal;
     }
@@ -564,6 +697,7 @@ async function executeInWorker(
       job.onProgress = onProgress;
     }
     const cleanup = (): void => {
+      clearQueuedJobTimer(job);
       signal?.removeEventListener('abort', onAbort);
     };
     const originalResolve = resolve;
@@ -577,10 +711,7 @@ async function executeInWorker(
       originalReject(error);
     };
     const onAbort = (): void => {
-      const pendingIndex = pendingJobs.indexOf(job);
-      if (pendingIndex !== -1) {
-        pendingJobs.splice(pendingIndex, 1);
-        job.reject(cancellationError());
+      if (rejectPendingJob(job, cancellationError())) {
         dispatchJobs();
         return;
       }
@@ -590,6 +721,14 @@ async function executeInWorker(
       }
     };
     signal?.addEventListener('abort', onAbort, { once: true });
+    job.queueTimer = globalThis.setTimeout(
+      () => {
+        if (rejectPendingJob(job, operationTimeoutError(timeoutMs, false))) {
+          dispatchJobs();
+        }
+      },
+      remainingTimeoutMs(startedAt, timeoutMs)
+    );
     pendingJobs.push(job);
     reportProgress(job, 'queued');
     dispatchJobs();
@@ -597,6 +736,7 @@ async function executeInWorker(
 }
 
 export async function preheat(options: PreheatOptions = {}): Promise<void> {
+  const startedAt = Date.now();
   assertBrowserSupport();
   validNonNegativeInteger(options.holdMs, 'holdMs');
   validNonNegativeInteger(options.timeoutMs, 'timeoutMs');
@@ -605,10 +745,11 @@ export async function preheat(options: PreheatOptions = {}): Promise<void> {
     kind: 'warm',
     bytes: new Uint8Array(0),
     wasmModule: null,
-    limitInputPixels: null
+    limitInputPixels: null,
+    limitOutputPixels: null
   };
   nextId += 1;
-  await executeInWorker(request, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  await executeInWorker(request, options.timeoutMs ?? DEFAULT_TIMEOUT_MS, undefined, undefined, startedAt);
   preheatedUntil = Math.max(preheatedUntil, Date.now() + (options.holdMs ?? 30_000));
 }
 
@@ -703,6 +844,9 @@ class GinPipeline {
     if (options.limitInputPixels !== false) {
       validPositiveInteger(options.limitInputPixels, 'limitInputPixels');
     }
+    if (options.limitOutputPixels !== false) {
+      validPositiveInteger(options.limitOutputPixels, 'limitOutputPixels');
+    }
     validPositiveInteger(options.maxPixels, 'maxPixels');
     validNonNegativeInteger(options.timeoutMs, 'timeoutMs');
     if (options.signal !== undefined && typeof options.signal.aborted !== 'boolean') {
@@ -724,6 +868,21 @@ class GinPipeline {
       return this.options.limitInputPixels === false ? null : this.options.limitInputPixels;
     }
     return this.options.maxPixels ?? DEFAULT_LIMIT_INPUT_PIXELS;
+  }
+
+  private outputPixelLimit(): number | null {
+    if (this.options.limitOutputPixels === false) {
+      return null;
+    }
+    return this.options.limitOutputPixels ?? DEFAULT_LIMIT_OUTPUT_PIXELS;
+  }
+
+  private resetFormatOptions(): void {
+    this.outputQuality = undefined;
+    this.jpegOptimizeCoding = undefined;
+    this.pngCompression = undefined;
+    this.pngFilter = undefined;
+    this.webpEffort = undefined;
   }
 
   /**
@@ -787,6 +946,7 @@ class GinPipeline {
     if (options.optimizeCoding !== undefined && typeof options.optimizeCoding !== 'boolean') {
       throw new GinError('GIN_INPUT_TYPE', 'optimizeCoding must be a boolean.');
     }
+    this.resetFormatOptions();
     this.outputFormat = 'jpeg';
     this.outputQuality = normalizeQuality(options.quality);
     this.jpegOptimizeCoding = options.optimizeCoding;
@@ -794,14 +954,15 @@ class GinPipeline {
   }
 
   png(options: PngOptions = {}): this {
+    this.resetFormatOptions();
     this.outputFormat = 'png';
-    this.outputQuality = undefined;
     this.pngCompression = normalizeIntegerRange(options.compression, 'compression', 0, 9);
     this.pngFilter = normalizePngFilter(options.filter);
     return this;
   }
 
   webp(options: WebpOptions = {}): this {
+    this.resetFormatOptions();
     this.outputFormat = 'webp';
     this.outputQuality = normalizeQuality(options.quality);
     this.webpEffort = normalizeIntegerRange(options.effort, 'effort', 0, 6);
@@ -809,25 +970,28 @@ class GinPipeline {
   }
 
   async metadata(): Promise<MetadataResult> {
+    const startedAt = Date.now();
     assertBrowserSupport();
     throwIfAborted(this.options.signal);
-    const bytes = await inputToBytes(this.input, this.options.transfer === true);
+    const operationTimeoutMs = this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const bytes = await awaitWithOperationDeadline(
+      inputToBytes(this.input, this.options.transfer === true),
+      startedAt,
+      operationTimeoutMs,
+      this.options.signal
+    );
     throwIfAborted(this.options.signal);
     const request: WorkerRequest = {
       id: nextId,
       kind: 'metadata',
       bytes,
       wasmModule: null,
-      limitInputPixels: this.pixelLimit()
+      limitInputPixels: this.pixelLimit(),
+      limitOutputPixels: null
     };
     nextId += 1;
 
-    const response = await executeInWorker(
-      request,
-      this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-      this.options.signal,
-      this.options.onProgress
-    );
+    const response = await executeInWorker(request, operationTimeoutMs, this.options.signal, this.options.onProgress, startedAt);
     if (response.kind !== 'metadata') {
       throw new GinError('GIN_ENGINE', 'The worker returned an unexpected response for metadata.');
     }
@@ -835,25 +999,28 @@ class GinPipeline {
   }
 
   async validate(): Promise<MetadataResult> {
+    const startedAt = Date.now();
     assertBrowserSupport();
     throwIfAborted(this.options.signal);
-    const bytes = await inputToBytes(this.input, this.options.transfer === true);
+    const operationTimeoutMs = this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const bytes = await awaitWithOperationDeadline(
+      inputToBytes(this.input, this.options.transfer === true),
+      startedAt,
+      operationTimeoutMs,
+      this.options.signal
+    );
     throwIfAborted(this.options.signal);
     const request: WorkerRequest = {
       id: nextId,
       kind: 'validate',
       bytes,
       wasmModule: null,
-      limitInputPixels: this.pixelLimit()
+      limitInputPixels: this.pixelLimit(),
+      limitOutputPixels: null
     };
     nextId += 1;
 
-    const response = await executeInWorker(
-      request,
-      this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-      this.options.signal,
-      this.options.onProgress
-    );
+    const response = await executeInWorker(request, operationTimeoutMs, this.options.signal, this.options.onProgress, startedAt);
     if (response.kind !== 'validate') {
       throw new GinError('GIN_ENGINE', 'The worker returned an unexpected response for validate.');
     }
@@ -861,9 +1028,16 @@ class GinPipeline {
   }
 
   async toBuffer(): Promise<BufferResult> {
+    const startedAt = Date.now();
     assertBrowserSupport();
     throwIfAborted(this.options.signal);
-    const bytes = await inputToBytes(this.input, this.options.transfer === true);
+    const operationTimeoutMs = this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const bytes = await awaitWithOperationDeadline(
+      inputToBytes(this.input, this.options.transfer === true),
+      startedAt,
+      operationTimeoutMs,
+      this.options.signal
+    );
     throwIfAborted(this.options.signal);
     const pipeline: PipelineRequest = {
       autorotate: this.autorotate,
@@ -902,17 +1076,13 @@ class GinPipeline {
       bytes,
       wasmModule: null,
       limitInputPixels: this.pixelLimit(),
+      limitOutputPixels: this.outputPixelLimit(),
       animated: this.options.animated !== false,
       pipeline
     };
     nextId += 1;
 
-    const response = await executeInWorker(
-      request,
-      this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-      this.options.signal,
-      this.options.onProgress
-    );
+    const response = await executeInWorker(request, operationTimeoutMs, this.options.signal, this.options.onProgress, startedAt);
     if (response.kind !== 'process') {
       throw new GinError('GIN_ENGINE', 'The worker returned an unexpected response for process.');
     }
@@ -948,6 +1118,9 @@ export async function processImage(input: GinInput, options: ProcessImageOptions
   const constructorOptions: GinOptions = {};
   if (options.limitInputPixels !== undefined) {
     constructorOptions.limitInputPixels = options.limitInputPixels;
+  }
+  if (options.limitOutputPixels !== undefined) {
+    constructorOptions.limitOutputPixels = options.limitOutputPixels;
   }
   if (options.timeoutMs !== undefined) {
     constructorOptions.timeoutMs = options.timeoutMs;
@@ -1002,26 +1175,57 @@ export async function processBatch(inputs: readonly GinInput[], options: Process
     throw new GinError('GIN_INPUT_TYPE', 'onBatchProgress must be a function.');
   }
   throwIfAborted(options.signal);
+  const batchController = new AbortController();
+  const forwardAbort = (): void => batchController.abort();
+  options.signal?.addEventListener('abort', forwardAbort, { once: true });
   let completed = 0;
   const total = inputs.length;
   const results = new Array<BlobResult>(total);
   let nextIndex = 0;
+  let failureSeen = false;
+  let firstFailure: unknown;
+  const { onBatchProgress, ...imageOptions } = options;
   const laneCount = Math.max(1, Math.min(poolLimit(), total));
+  const noteFailure = (error: unknown): never => {
+    if (!failureSeen) {
+      failureSeen = true;
+      firstFailure = error;
+      batchController.abort();
+    }
+    throw error;
+  };
   const runLane = async (): Promise<void> => {
-    while (nextIndex < total) {
-      throwIfAborted(options.signal);
-      const index = nextIndex;
-      nextIndex += 1;
-      results[index] = await processImage(inputs[index], options);
+    while (!failureSeen && nextIndex < total) {
+      let index = -1;
+      try {
+        if (batchController.signal.aborted) {
+          throw cancellationError();
+        }
+        index = nextIndex;
+        nextIndex += 1;
+        results[index] = await processImage(inputs[index], { ...imageOptions, signal: batchController.signal });
+      } catch (error) {
+        noteFailure(error);
+      }
       completed += 1;
       try {
-        options.onBatchProgress?.({ completed, total, index });
+        onBatchProgress?.({ completed, total, index });
       } catch {
         // User progress callbacks must not break image processing.
       }
     }
   };
-  await Promise.all(Array.from({ length: laneCount }, () => runLane()));
+  try {
+    await Promise.allSettled(Array.from({ length: laneCount }, () => runLane()));
+  } finally {
+    options.signal?.removeEventListener('abort', forwardAbort);
+  }
+  if (failureSeen) {
+    throw firstFailure;
+  }
+  if (batchController.signal.aborted) {
+    throw cancellationError();
+  }
   return results;
 }
 

@@ -100,6 +100,13 @@ describe('API validation', () => {
     await expect(processImage(input, { format: 'bad' as never })).rejects.toThrow('format must be one of: jpeg, png, webp.');
   });
 
+  it('validates explicit output pixel limits', () => {
+    expect(() => gin(input, { limitOutputPixels: 0 })).toThrow('limitOutputPixels must be a positive integer.');
+    expect(() => gin(input, { limitOutputPixels: 1.5 })).toThrow('limitOutputPixels must be a positive integer.');
+    expect(() => gin(input, { limitOutputPixels: false })).not.toThrow();
+    expect(() => gin(input, { limitOutputPixels: 1_000 })).not.toThrow();
+  });
+
   it('rejects invalid cancellation and progress options', () => {
     expect(() => gin(input, { signal: {} as AbortSignal })).toThrow('signal must be an AbortSignal.');
     expect(() => gin(input, { onProgress: true as never })).toThrow('onProgress must be a function.');

@@ -124,6 +124,7 @@ const result = await processImage(input, {
   format: 'jpeg',
   quality: 82,
   limitInputPixels: 40_000_000,
+  limitOutputPixels: 40_000_000,
   timeoutMs: 10_000,
   signal: abortController.signal,
   onProgress: ({ stage }) => updateUi(stage)
@@ -151,9 +152,13 @@ const advanced = await gin(input)
 - `toBuffer()` and `toBlob()`: execute the chain and return bytes plus resulting logical frame width and height.
 - `signal` cancels queued or active work. Aborting active work terminates its worker and the pool recreates capacity lazily.
 - `onProgress` receives discrete stages: `queued`, `decoding`, `processing` and `encoding`. `processBatch(inputs, options)` starts at most the worker-pool width at a time, so input bytes are materialized lazily instead of copying a whole large batch up front. It reports completed items as `{ completed, total, index }`; the library does not invent a percentage inside a stage.
-- Implemented defaults: `animated: true`, `limitInputPixels: 40_000_000`, `timeoutMs: 10_000`, JPEG format, `fit: 'inside'` and `withoutEnlargement: false`.
+- Implemented defaults: `animated: true`, `limitInputPixels: 40_000_000`, `limitOutputPixels: 40_000_000`, `timeoutMs: 10_000`, JPEG format, `fit: 'inside'` and `withoutEnlargement: false`.
 - `animated` applies when animated WebP input is exported as WebP. The default preserves every frame; `animated: false` explicitly processes only the first frame.
 - `limitInputPixels: false` explicitly disables the input pixel limit. `maxPixels` remains as a compatibility alias.
+- `limitOutputPixels` bounds output raster pixels before resize/embed work is realized and again before encoding. Animated WebP preserved as WebP counts all output frames; first-frame output counts one frame. The pre-crop resize raster of `cover` is included because libvips must realize it before cropping. `limitOutputPixels: false` explicitly disables this separate output limit.
+- `timeoutMs` is a total operation deadline covering input materialization, initial engine download/compilation, queue waiting and active execution. Startup/queued expiry rejects without terminating a healthy worker; active expiry terminates the worker.
+- Selecting `jpeg()`, `png()` or `webp()` resets options belonging to any previously selected format. The worker also applies only encoder fields belonging to the final format as a defensive boundary.
+- `processBatch()` stops launching new inputs after the first failure, signals cancellation to in-flight work and waits for every lane to stop before rejecting with the first failure; progress already reported for completed inputs is preserved.
 - `quality` is an integer from 1 to 100 for JPEG and WebP; PNG does not receive quality in this version. If quality is omitted, the libvips exporter default is used. JPEG `optimizeCoding` defaults to `true`; PNG `compression` accepts 0-9 and `filter` maps to the libpng filter bitmask; WebP `effort` accepts 0-6.
 
 ## Geometric resize fits, position and background
@@ -223,8 +228,9 @@ Public errors use `GinError` with a stable `code`:
 - `GIN_INPUT_TYPE`: unsupported input or invalid parameters.
 - `GIN_FORMAT`: unsupported or unrecognized format.
 - `GIN_DECODE`: damaged or undecodable image.
-- `GIN_PIXEL_LIMIT`: input exceeds the pixel limit.
-- `GIN_TIMEOUT`: maximum time exhausted; the worker was terminated.
+- `GIN_PIXEL_LIMIT`: input exceeds the input pixel limit.
+- `GIN_OUTPUT_PIXEL_LIMIT`: the output raster exceeds the output pixel limit.
+- `GIN_TIMEOUT`: maximum total operation time exhausted; an active worker was terminated when necessary.
 - `GIN_CANCELLED`: the operation was canceled through its `AbortSignal`; an active worker was terminated when necessary.
 - `GIN_ENGINE`: internal engine or worker failure.
 
@@ -238,7 +244,7 @@ Validation and normal processing propagate pipeline errors with the same stable 
 4. Load with `vips.Image.newFromBuffer` using `fail_on: 2` for inspection. In animated WebP-to-WebP mode, reload with `n: -1` so all frames form the engine's vertical strip; otherwise continue with the first-frame image.
 5. Read logical frame width, logical frame height and page count before materializing the image.
 6. Reject if the effective pixel count exceeds `limitInputPixels`, unless explicitly unlimited. The effective count is `width * frameHeight * pages` only for animated processing or validation; first-frame modes count one frame.
-7. For strong reductions, calculate initial horizontal/vertical shrink factors from logical frame dimensions in the pre-resize coordinate system and reload JPEG with integer `shrink` or WebP with fractional `scale` using only their common reduction. Animated WebP preload also passes `n: -1`. JPEG exact integer reductions use the next smaller shrink factor, matching sharp's libjpeg rounding workaround. PNG has no equivalent fast path in this implementation. This shortcut is not used when an explicit rotation was chained before `resize()`.
+7. Before resize is realized, estimate the largest output raster from the exact post-preload dimensions and shrink factors, including every preserved animation frame and the pre-crop cover raster; reject with `GIN_OUTPUT_PIXEL_LIMIT` if it exceeds `limitOutputPixels`. A final authoritative dimension check runs before encoding. For strong reductions, calculate initial horizontal/vertical shrink factors from logical frame dimensions in the pre-resize coordinate system and reload JPEG with integer `shrink` or WebP with fractional `scale` using only their common reduction. Animated WebP preload also passes `n: -1`. JPEG exact integer reductions use the next smaller shrink factor, matching sharp's libjpeg rounding workaround. PNG has no equivalent fast path in this implementation. This shortcut is not used when an explicit rotation was chained before `resize()`.
 8. Apply ICC conversion to sRGB for JPEG only when needed. sRGB inputs without a profile, or with a functionally equivalent sRGB profile, skip the transform.
 9. If an explicit rotation was chained before `resize()`, apply pending automatic EXIF orientation first and then the explicit `rot90`/`rot180`/`rot270` operation. This preserves chain order before resizing.
 10. Recalculate horizontal/vertical shrink factors from the dimensions at this exact point. Target axes are swapped only when a 90/270-degree automatic EXIF orientation is still pending for the post-resize rotation path; a post-resize explicit rotation never affects this calculation.

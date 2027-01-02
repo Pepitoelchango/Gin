@@ -143,6 +143,12 @@ Use `limitInputPixels` to change the input pixel limit, or `limitInputPixels: fa
 await gin(file, { limitInputPixels: 10_000_000 }).metadata();
 ```
 
+Output raster pixels are limited separately by `limitOutputPixels` (40,000,000 by default). The output limit is checked before resize/embed work is realized and again before encoding. For animated WebP preserved as WebP it counts every output frame; first-frame output counts one frame. Because a cover crop happens after proportional resize, the pre-crop resize raster is also bounded. Use `limitOutputPixels: false` only for trusted inputs and intentional very large outputs:
+
+```ts
+await gin(file, { limitOutputPixels: 20_000_000 }).resize({ width: 3000, height: 3000 }).jpeg().toBuffer();
+```
+
 ## Input ownership
 
 `Blob` and `File` are the preferred inputs: they are immutable and cannot be detached. For `ArrayBuffer` and `Uint8Array`, Gin copies input bytes by default so the caller's buffer remains intact and reusable. Passing `transfer: true` explicitly transfers ownership when possible: an `ArrayBuffer` or a `Uint8Array` covering its entire backing `ArrayBuffer` is detached after dispatch. Partial views and shared-memory-backed views are still copied because transferring them would detach unrelated memory.
@@ -235,11 +241,13 @@ const resultPromise = gin(file, {
 cancelButton.onclick = () => controller.abort();
 ```
 
-Cancellation rejects with `GIN_CANCELLED`. For batches, `processBatch(inputs, options)` runs independent `processImage` calls with bounded concurrency and reports each completed item as `{ completed, total, index }`; all items can share the same `AbortSignal`. Suggested UX thresholds: no indicator below 100 ms, immediate preview for 100 ms-1 s, batch progress after 3 s and a visible cancel control when work can exceed 10 s.
+Cancellation rejects with `GIN_CANCELLED`. `timeoutMs` is a total deadline for each public operation: it includes input materialization, initial engine download/compilation, queue waiting and active worker execution. Expiry before startup or while queued rejects without terminating a healthy worker; expiry while active terminates that worker so capacity can recover.
+
+For batches, `processBatch(inputs, options)` runs independent `processImage` calls with bounded concurrency and reports each completed item as `{ completed, total, index }`; all items can share the same `AbortSignal`. After the first failure no new inputs are started, in-flight work receives cancellation, and the batch promise waits for those lanes to stop before rejecting with the first failure. Suggested UX thresholds: no indicator below 100 ms, immediate preview for 100 ms-1 s, batch progress after 3 s and a visible cancel control when work can exceed 10 s.
 
 ## Encoder options
 
-Encoder speed/size options are explicit and defaults are unchanged:
+Encoder speed/size options are explicit and defaults are unchanged. Selecting `jpeg()`, `png()` or `webp()` defines the complete encoder configuration for that final format, so options from a previously selected format do not remain active:
 
 ```ts
 await gin(file).jpeg({ quality: 82, optimizeCoding: false }).toBlob();

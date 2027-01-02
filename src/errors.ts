@@ -4,6 +4,7 @@ export type GinErrorCode =
   | 'GIN_FORMAT'
   | 'GIN_DECODE'
   | 'GIN_PIXEL_LIMIT'
+  | 'GIN_OUTPUT_PIXEL_LIMIT'
   | 'GIN_TIMEOUT'
   | 'GIN_CANCELLED'
   | 'GIN_ENGINE';
