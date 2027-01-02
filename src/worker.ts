@@ -721,12 +721,9 @@ function embedMultipage(
   pageHeight: number,
   images: VipsImage[]
 ): VipsImage {
-  const frames = splitMultipageFrames(image, pageHeight, nPages, images).map((frame) => {
-    const embedded = frame.embed(left, top, width, height, { extend: 'background', background });
-    images.push(embedded);
-    return embedded;
-  });
-  return joinMultipageFrames(engine, frames, images);
+  return transformMultipage(engine, image, pageHeight, nPages, images, (frame) =>
+    frame.embed(left, top, width, height, { extend: 'background', background })
+  );
 }
 
 function rotateMultipage(
@@ -796,6 +793,290 @@ function preloadForResize(
   return null;
 }
 
+type ImagePipeline = NonNullable<WorkerRequest['pipeline']>;
+
+interface ProcessingState {
+  image: VipsImage;
+  pageHeight: number;
+  nPages: number;
+  animationDelay: number[];
+  animationLoop: number | undefined;
+  shouldPremultiplyAlpha: boolean;
+  premultiplyFormat: string;
+}
+
+function initialProcessingState(
+  request: WorkerRequest,
+  engine: VipsEngine,
+  inspected: InspectedImage,
+  images: VipsImage[],
+  animatedMultipage: boolean
+): ProcessingState {
+  let image = inspected.image;
+  const state: ProcessingState = {
+    image,
+    pageHeight: image.height,
+    nPages: animatedMultipage ? inspected.metadata.pages : 1,
+    animationDelay: [],
+    animationLoop: undefined,
+    shouldPremultiplyAlpha: false,
+    premultiplyFormat: image.format
+  };
+
+  if (animatedMultipage) {
+    const allFrames = engine.Image.newFromBuffer(request.bytes, '', { fail_on: 2, n: -1 });
+    if (allFrames.getTypeof('delay') !== 0) {
+      state.animationDelay = allFrames.getArrayInt('delay');
+    }
+    state.animationLoop = metadataInt(allFrames, 'loop');
+    images[0] = allFrames;
+    try {
+      image.delete();
+    } catch {
+      // Best-effort cleanup.
+    }
+    image = allFrames;
+    state.image = image;
+    state.pageHeight = pageHeightOf(image);
+    state.nPages = pageCountOf(image);
+  }
+  return state;
+}
+
+function rotateRightAngle(
+  state: ProcessingState,
+  engine: VipsEngine,
+  angle: RotationAngle,
+  animatedMultipage: boolean,
+  images: VipsImage[]
+): void {
+  const inputWidth = state.image.width;
+  if (animatedMultipage) {
+    const rotated = rotateMultipage(engine, state.image, angle, state.pageHeight, state.nPages, images);
+    state.image = rotated.image;
+    state.pageHeight = rotated.pageHeight;
+  } else {
+    state.image = angle === 90 ? state.image.rot90() : angle === 180 ? state.image.rot180() : state.image.rot270();
+    images.push(state.image);
+    state.pageHeight = angle === 180 ? state.pageHeight : inputWidth;
+  }
+}
+
+function applyAutorotation(
+  state: ProcessingState,
+  engine: VipsEngine,
+  orientation: number,
+  animatedMultipage: boolean,
+  images: VipsImage[]
+): void {
+  if (orientation === 1) {
+    return;
+  }
+  if (animatedMultipage) {
+    const rotated = autorotateMultipage(engine, state.image, orientation, state.pageHeight, state.nPages, images);
+    state.image = rotated.image;
+    state.pageHeight = rotated.pageHeight;
+  } else {
+    const inputWidth = state.image.width;
+    state.image = state.image.autorot();
+    images.push(state.image);
+    if (orientation >= 5 && orientation <= 8) {
+      state.pageHeight = inputWidth;
+    }
+  }
+}
+
+function applyResizePreload(state: ProcessingState, preloaded: VipsImage | null, animatedMultipage: boolean, images: VipsImage[]): void {
+  if (preloaded === null) {
+    return;
+  }
+  images[0] = preloaded;
+  try {
+    state.image.delete();
+  } catch {
+    // Best-effort cleanup.
+  }
+  state.image = preloaded;
+  state.pageHeight = pageHeightOf(preloaded);
+  if (animatedMultipage) {
+    state.nPages = pageCountOf(preloaded);
+  }
+}
+
+function applyResizeTransform(
+  state: ProcessingState,
+  resize: ResizeOperation,
+  orientation: number,
+  rotateBeforeResize: RotationAngle | undefined,
+  animatedMultipage: boolean,
+  images: VipsImage[]
+): void {
+  const [hshrink, logicalVshrink] = resizeShrink(state.image, resize, orientation, rotateBeforeResize, state.pageHeight);
+  const targetPageHeight = Math.max(1, roundTiesToEven(state.pageHeight / logicalVshrink));
+  let vshrink = logicalVshrink;
+  if (animatedMultipage && state.nPages > 1 && state.image.height > state.pageHeight) {
+    vshrink = state.image.height / (targetPageHeight * state.nPages);
+  }
+  const shouldResize = hshrink !== 1 || vshrink !== 1;
+  state.premultiplyFormat = state.image.format;
+  state.shouldPremultiplyAlpha = state.image.hasAlpha() && shouldResize;
+  if (state.shouldPremultiplyAlpha) {
+    state.image = state.image.premultiply();
+    images.push(state.image);
+    state.image = state.image.cast(state.premultiplyFormat);
+    images.push(state.image);
+  }
+  if (shouldResize) {
+    state.image = state.image.resize(1 / hshrink, {
+      vscale: 1 / vshrink,
+      ...(resize.kernel === undefined ? {} : { kernel: resize.kernel })
+    });
+    images.push(state.image);
+  }
+  state.pageHeight = targetPageHeight;
+}
+
+function applyCoverCrop(
+  request: WorkerRequest,
+  state: ProcessingState,
+  resize: ResizeOperation,
+  engine: VipsEngine,
+  animatedMultipage: boolean,
+  images: VipsImage[]
+): WorkerFailure | null {
+  const inputWidth = state.image.width;
+  const inputHeight = animatedMultipage ? state.pageHeight : state.image.height;
+  const outputWidth = Math.min(inputWidth, resize.width ?? inputWidth);
+  const outputHeight = Math.min(inputHeight, resize.height ?? inputHeight);
+  const dynamicPosition = resize.position === 16 || resize.position === 17;
+  if (inputWidth === outputWidth && inputHeight === outputHeight) {
+    return null;
+  }
+  if (animatedMultipage && dynamicPosition) {
+    return {
+      id: request.id,
+      ok: false,
+      code: 'GIN_INPUT_TYPE',
+      message:
+        'entropy and attention positions are not supported for animated multipage WebP output. Use animated: false or export JPEG/PNG for first-frame smart cropping.'
+    };
+  }
+  if (dynamicPosition) {
+    state.image = state.image.smartcrop(outputWidth, outputHeight, {
+      interesting: resize.position === 16 ? 2 : 3,
+      premultiplied: state.shouldPremultiplyAlpha
+    });
+    images.push(state.image);
+  } else {
+    const [left, top] = calculateCropOffsets(inputWidth, inputHeight, outputWidth, outputHeight, resize.position);
+    if (animatedMultipage) {
+      state.image = cropMultipage(engine, state.image, left, top, outputWidth, outputHeight, state.nPages, state.pageHeight, images);
+    } else {
+      state.image = state.image.extractArea(left, top, outputWidth, outputHeight);
+      images.push(state.image);
+    }
+  }
+  state.pageHeight = outputHeight;
+  return null;
+}
+
+function applyContainEmbed(
+  state: ProcessingState,
+  resize: ResizeOperation,
+  engine: VipsEngine,
+  animatedMultipage: boolean,
+  images: VipsImage[]
+): void {
+  const inputWidth = state.image.width;
+  const inputHeight = animatedMultipage ? state.pageHeight : state.image.height;
+  const outputWidth = resize.width ?? inputWidth;
+  const outputHeight = resize.height ?? inputHeight;
+  if (inputWidth === outputWidth && inputHeight === outputHeight) {
+    return;
+  }
+  const background = resizeBackground(state.image, resize.background, state.shouldPremultiplyAlpha);
+  if (resize.background[3] < 255 && !state.image.hasAlpha()) {
+    const multiplier = is16Bit(state.image) ? 256 : 1;
+    state.image = state.image.bandjoin([255 * multiplier]);
+    images.push(state.image);
+  }
+  const [left, top] = calculateEmbedOffsets(inputWidth, inputHeight, outputWidth, outputHeight, resize.position);
+  const embeddedWidth = Math.max(inputWidth, outputWidth);
+  const embeddedHeight = Math.max(inputHeight, outputHeight);
+  if (animatedMultipage) {
+    state.image = embedMultipage(
+      engine,
+      state.image,
+      left,
+      top,
+      embeddedWidth,
+      embeddedHeight,
+      background,
+      state.nPages,
+      state.pageHeight,
+      images
+    );
+  } else {
+    state.image = state.image.embed(left, top, embeddedWidth, embeddedHeight, {
+      extend: 'background',
+      background
+    });
+    images.push(state.image);
+  }
+  state.pageHeight = embeddedHeight;
+}
+
+function unpremultiplyAfterTransform(state: ProcessingState, images: VipsImage[]): void {
+  if (!state.shouldPremultiplyAlpha) {
+    return;
+  }
+  state.image = state.image.unpremultiply();
+  images.push(state.image);
+  state.image = state.image.cast(state.premultiplyFormat);
+  images.push(state.image);
+}
+
+function prepareAnimatedExport(state: ProcessingState, images: VipsImage[]): void {
+  const exportImage = state.image.copy();
+  images.push(exportImage);
+  exportImage.setInt('page-height', state.pageHeight);
+  exportImage.setInt('n-pages', state.nPages);
+  if (state.animationDelay.length > 0) {
+    exportImage.setArrayInt(
+      'delay',
+      state.animationDelay.length === 1 ? Array.from({ length: state.nPages }, () => state.animationDelay[0] ?? 0) : state.animationDelay
+    );
+  }
+  if (state.animationLoop !== undefined) {
+    exportImage.setInt('loop', state.animationLoop);
+  }
+  state.image = exportImage;
+}
+
+function encoderOptions(pipeline: ImagePipeline): Record<string, number | boolean> {
+  const options: Record<string, number | boolean> = {};
+  if (pipeline.quality !== undefined && pipeline.format !== 'png') {
+    options.Q = pipeline.quality;
+  }
+  if (pipeline.format === 'jpeg') {
+    options.optimize_coding = pipeline.jpegOptimizeCoding ?? true;
+    options.keep = 0;
+  } else {
+    // Strip privacy metadata while preserving the ICC profile needed for correct color.
+    options.keep = 8;
+  }
+  if (pipeline.pngCompression !== undefined) {
+    options.compression = pipeline.pngCompression;
+  }
+  if (pipeline.pngFilter !== undefined) {
+    options.filter = pipeline.pngFilter;
+  }
+  if (pipeline.webpEffort !== undefined) {
+    options.effort = pipeline.webpEffort;
+  }
+  return options;
+}
+
 function processImage(request: WorkerRequest, engine: VipsEngine): WorkerResponse {
   if (request.pipeline === undefined) {
     return {
@@ -814,247 +1095,69 @@ function processImage(request: WorkerRequest, engine: VipsEngine): WorkerRespons
   const images: VipsImage[] = [inspected.image];
   try {
     reportWorkerProgress(request.id, 'processing');
-    let image = inspected.image;
     const pipeline = request.pipeline;
     const animatedMultipage =
       inspected.metadata.format === 'webp' && inspected.metadata.pages > 1 && pipeline.format === 'webp' && request.animated !== false;
-    let nPages = animatedMultipage ? inspected.metadata.pages : 1;
-    let pageHeight = image.height;
-    let animationDelay: number[] = [];
-    let animationLoop: number | undefined;
+    const state = initialProcessingState(request, engine, inspected, images, animatedMultipage);
+    const orientation = pipeline.autorotate && state.image.getTypeof('orientation') !== 0 ? state.image.getInt('orientation') : 1;
 
-    if (animatedMultipage) {
-      const allFrames = engine.Image.newFromBuffer(request.bytes, '', { fail_on: 2, n: -1 });
-      if (allFrames.getTypeof('delay') !== 0) {
-        animationDelay = allFrames.getArrayInt('delay');
-      }
-      animationLoop = metadataInt(allFrames, 'loop');
-      images[0] = allFrames;
-      try {
-        image.delete();
-      } catch {
-        // Best-effort cleanup.
-      }
-      image = allFrames;
-      pageHeight = pageHeightOf(image);
-      nPages = pageCountOf(image);
-    }
+    const preloaded = preloadForResize(request, engine, state.image, orientation, animatedMultipage);
+    applyResizePreload(state, preloaded, animatedMultipage, images);
 
-    const rotateRightAngle = (angle: RotationAngle): void => {
-      const inputWidth = image.width;
-      if (animatedMultipage) {
-        const rotated = rotateMultipage(engine, image, angle, pageHeight, nPages, images);
-        image = rotated.image;
-        pageHeight = rotated.pageHeight;
-      } else {
-        image = angle === 90 ? image.rot90() : angle === 180 ? image.rot180() : image.rot270();
-        images.push(image);
-        pageHeight = angle === 180 ? pageHeight : inputWidth;
-      }
-    };
-
-    const orientation = pipeline.autorotate && image.getTypeof('orientation') !== 0 ? image.getInt('orientation') : 1;
-    const applyAutorotation = (): void => {
-      if (orientation === 1) {
-        return;
-      }
-      if (animatedMultipage) {
-        const rotated = autorotateMultipage(engine, image, orientation, pageHeight, nPages, images);
-        image = rotated.image;
-        pageHeight = rotated.pageHeight;
-      } else {
-        const inputWidth = image.width;
-        image = image.autorot();
-        images.push(image);
-        if (orientation >= 5 && orientation <= 8) {
-          pageHeight = inputWidth;
-        }
-      }
-    };
-
-    const preloaded = preloadForResize(request, engine, image, orientation, animatedMultipage);
-    if (preloaded !== null) {
-      images[0] = preloaded;
-      try {
-        image.delete();
-      } catch {
-        // Best-effort cleanup.
-      }
-      image = preloaded;
-      pageHeight = pageHeightOf(image);
-      if (animatedMultipage) {
-        nPages = pageCountOf(image);
-      }
-    }
-
-    if (pipeline.format === 'jpeg' && needsIccTransform(image)) {
-      image = image.iccTransform('srgb', { embedded: true, intent: 'perceptual' });
-      images.push(image);
+    if (pipeline.format === 'jpeg' && needsIccTransform(state.image)) {
+      state.image = state.image.iccTransform('srgb', { embedded: true, intent: 'perceptual' });
+      images.push(state.image);
     }
 
     const rotateBeforeResize = pipeline.rotateBeforeResize === true ? pipeline.rotate : undefined;
     let autorotationApplied = false;
     if (rotateBeforeResize !== undefined) {
       if (pipeline.autorotate) {
-        applyAutorotation();
+        applyAutorotation(state, engine, orientation, animatedMultipage, images);
         autorotationApplied = true;
       }
-      rotateRightAngle(rotateBeforeResize);
+      rotateRightAngle(state, engine, rotateBeforeResize, animatedMultipage, images);
     }
 
-    let shouldPremultiplyAlpha = false;
-    let premultiplyFormat = image.format;
     if (pipeline.resize !== undefined) {
-      const [hshrink, logicalVshrink] = resizeShrink(image, pipeline.resize, orientation, rotateBeforeResize, pageHeight);
-      const targetPageHeight = Math.max(1, roundTiesToEven(pageHeight / logicalVshrink));
-      let vshrink = logicalVshrink;
-      if (animatedMultipage && nPages > 1 && image.height > pageHeight) {
-        vshrink = image.height / (targetPageHeight * nPages);
-      }
-      const shouldResize = hshrink !== 1 || vshrink !== 1;
-      premultiplyFormat = image.format;
-      shouldPremultiplyAlpha = image.hasAlpha() && shouldResize;
-      if (shouldPremultiplyAlpha) {
-        image = image.premultiply();
-        images.push(image);
-        image = image.cast(premultiplyFormat);
-        images.push(image);
-      }
-      if (shouldResize) {
-        image = image.resize(1 / hshrink, {
-          vscale: 1 / vshrink,
-          ...(pipeline.resize.kernel === undefined ? {} : { kernel: pipeline.resize.kernel })
-        });
-        images.push(image);
-      }
-      pageHeight = targetPageHeight;
+      applyResizeTransform(state, pipeline.resize, orientation, rotateBeforeResize, animatedMultipage, images);
     }
 
     if (pipeline.autorotate && !autorotationApplied) {
-      applyAutorotation();
+      applyAutorotation(state, engine, orientation, animatedMultipage, images);
     }
 
     if (pipeline.rotate !== undefined && rotateBeforeResize === undefined) {
-      rotateRightAngle(pipeline.rotate);
+      rotateRightAngle(state, engine, pipeline.rotate, animatedMultipage, images);
     }
 
     if (pipeline.resize?.fit === 'cover') {
-      const inputWidth = image.width;
-      const inputHeight = animatedMultipage ? pageHeight : image.height;
-      const outputWidth = Math.min(inputWidth, pipeline.resize.width ?? inputWidth);
-      const outputHeight = Math.min(inputHeight, pipeline.resize.height ?? inputHeight);
-      const dynamicPosition = pipeline.resize.position === 16 || pipeline.resize.position === 17;
-      if (inputWidth !== outputWidth || inputHeight !== outputHeight) {
-        if (animatedMultipage && dynamicPosition) {
-          return {
-            id: request.id,
-            ok: false,
-            code: 'GIN_INPUT_TYPE',
-            message:
-              'entropy and attention positions are not supported for animated multipage WebP output. Use animated: false or export JPEG/PNG for first-frame smart cropping.'
-          };
-        }
-        if (dynamicPosition) {
-          image = image.smartcrop(outputWidth, outputHeight, {
-            interesting: pipeline.resize.position === 16 ? 2 : 3,
-            premultiplied: shouldPremultiplyAlpha
-          });
-          images.push(image);
-        } else {
-          const [left, top] = calculateCropOffsets(inputWidth, inputHeight, outputWidth, outputHeight, pipeline.resize.position);
-          if (animatedMultipage) {
-            image = cropMultipage(engine, image, left, top, outputWidth, outputHeight, nPages, pageHeight, images);
-          } else {
-            image = image.extractArea(left, top, outputWidth, outputHeight);
-            images.push(image);
-          }
-        }
-        pageHeight = outputHeight;
+      const failure = applyCoverCrop(request, state, pipeline.resize, engine, animatedMultipage, images);
+      if (failure !== null) {
+        return failure;
       }
     }
 
     if (pipeline.resize?.fit === 'contain') {
-      const inputWidth = image.width;
-      const inputHeight = animatedMultipage ? pageHeight : image.height;
-      const outputWidth = pipeline.resize.width ?? inputWidth;
-      const outputHeight = pipeline.resize.height ?? inputHeight;
-      if (inputWidth !== outputWidth || inputHeight !== outputHeight) {
-        const background = resizeBackground(image, pipeline.resize.background, shouldPremultiplyAlpha);
-        if (pipeline.resize.background[3] < 255 && !image.hasAlpha()) {
-          const multiplier = is16Bit(image) ? 256 : 1;
-          image = image.bandjoin([255 * multiplier]);
-          images.push(image);
-        }
-        const [left, top] = calculateEmbedOffsets(inputWidth, inputHeight, outputWidth, outputHeight, pipeline.resize.position);
-        const embeddedWidth = Math.max(inputWidth, outputWidth);
-        const embeddedHeight = Math.max(inputHeight, outputHeight);
-        if (animatedMultipage) {
-          image = embedMultipage(engine, image, left, top, embeddedWidth, embeddedHeight, background, nPages, pageHeight, images);
-        } else {
-          image = image.embed(left, top, embeddedWidth, embeddedHeight, {
-            extend: 'background',
-            background
-          });
-          images.push(image);
-        }
-        pageHeight = embeddedHeight;
-      }
+      applyContainEmbed(state, pipeline.resize, engine, animatedMultipage, images);
     }
 
-    if (shouldPremultiplyAlpha) {
-      image = image.unpremultiply();
-      images.push(image);
-      image = image.cast(premultiplyFormat);
-      images.push(image);
-    }
+    unpremultiplyAfterTransform(state, images);
 
     if (animatedMultipage) {
-      const exportImage = image.copy();
-      images.push(exportImage);
-      exportImage.setInt('page-height', pageHeight);
-      exportImage.setInt('n-pages', nPages);
-      if (animationDelay.length > 0) {
-        exportImage.setArrayInt(
-          'delay',
-          animationDelay.length === 1 ? Array.from({ length: nPages }, () => animationDelay[0] ?? 0) : animationDelay
-        );
-      }
-      if (animationLoop !== undefined) {
-        exportImage.setInt('loop', animationLoop);
-      }
-      image = exportImage;
+      prepareAnimatedExport(state, images);
     }
 
-    const options: Record<string, number | boolean> = {};
-    if (pipeline.quality !== undefined && pipeline.format !== 'png') {
-      options.Q = pipeline.quality;
-    }
-    if (pipeline.format === 'jpeg') {
-      options.optimize_coding = pipeline.jpegOptimizeCoding ?? true;
-      options.keep = 0;
-    } else {
-      // Strip privacy metadata while preserving the ICC profile needed for correct color.
-      options.keep = 8;
-    }
-    if (pipeline.pngCompression !== undefined) {
-      options.compression = pipeline.pngCompression;
-    }
-    if (pipeline.pngFilter !== undefined) {
-      options.filter = pipeline.pngFilter;
-    }
-    if (pipeline.webpEffort !== undefined) {
-      options.effort = pipeline.webpEffort;
-    }
     reportWorkerProgress(request.id, 'encoding');
-    const data = image.writeToBuffer(formatSuffix(pipeline.format), options);
+    const data = state.image.writeToBuffer(formatSuffix(pipeline.format), encoderOptions(pipeline));
 
     return {
       id: request.id,
       ok: true,
       kind: 'process',
       data,
-      width: image.width,
-      height: animatedMultipage ? pageHeight : image.height,
+      width: state.image.width,
+      height: animatedMultipage ? state.pageHeight : state.image.height,
       format: pipeline.format
     };
   } catch (error) {
