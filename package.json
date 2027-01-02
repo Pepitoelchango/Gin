@@ -62,7 +62,11 @@
   "files": [
     "dist/lib",
     "licenses",
-    "./THIRD_PARTY_NOTICES.md"
+    "./THIRD_PARTY_NOTICES.md",
+    "./engine/README.md",
+    "./engine/versions.json",
+    "./engine/wasm-vips-trim.patch",
+    "./scripts/build-engine.sh"
   ],
   "sideEffects": false
 }

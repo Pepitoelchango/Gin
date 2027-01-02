@@ -2,7 +2,7 @@
 
 ## Current status
 
-Gin is prepared as the scoped npm package `@pepitoelchango/gin`, version `0.1.0`, but it is **not published yet**. The repository contains the package metadata, build artifact configuration, changelog and a manual release workflow. Do not assume that `npm install @pepitoelchango/gin` works before the owner completes the first release.
+Gin is prepared as the scoped npm package `@pepitoelchango/gin`, version `0.1.0`, but it is **not published yet**. The repository contains the package metadata, build artifact configuration, changelog and a manual staged-release workflow. Do not assume that `npm install @pepitoelchango/gin` works before the owner completes the first release.
 
 This document is an owner-operated release runbook. Devin, CI automation and contributors must not request, store or use npm tokens or one-time 2FA codes.
 
@@ -10,13 +10,13 @@ This document is an owner-operated release runbook. Devin, CI automation and con
 
 Before the first release, the owner must manually verify:
 
-1. They control the npm account `pepitoelchango` or otherwise control the `@pepitoelchango` scope. Checking that the package name currently returns 404 does **not** prove account or scope ownership.
+1. They control the npm account `pepitoelchango` or otherwise control the `@pepitoelchango` scope. Checking that the package name currently returns 404 does **not** prove account or scope ownership, because npm can also use 404 when the viewer lacks permission. This ownership check is reserved to the owner and is not represented as completed here.
 2. npm two-factor authentication is enabled for publishing actions.
-3. The local machine uses Node 24.
+3. The local machine uses Node 24.22.3.
 4. The local machine uses npm 12.2.3 for the bootstrap release:
 
    ```bash
-   npm install -g npm@12.2.3
+   npm install -g npm@12.2.3 --ignore-scripts
    npm --version
    ```
 
@@ -44,7 +44,7 @@ Trusted publishing cannot be configured before the package exists in npm, and `n
    npm run test:e2e
    ```
 
-   Inspect the dry-run tarball contents before continuing. It must contain `dist/lib`, license files, third-party notices, `README.md` and `LICENSE`.
+   Inspect the dry-run tarball contents before continuing. It must contain `dist/lib`, license files, third-party notices, `README.md`, `LICENSE`, and the WASM source/build correspondence inputs `engine/README.md`, `engine/versions.json`, `engine/wasm-vips-trim.patch` and `scripts/build-engine.sh`.
 
 3. Only when the owner intentionally decides to publish, run:
 
@@ -64,16 +64,27 @@ Trusted publishing cannot be configured before the package exists in npm, and `n
 
    Confirm the package name, version, file list and tarball contents. Approval is a human decision and requires the owner's 2FA, either in the npmjs.com staged-release interface or with `npm stage approve <stage-id>` after local owner authentication. If the tarball is wrong, use `npm stage reject <stage-id>` and fix the source instead of forcing publication.
 
-5. Do not create a git tag or GitHub release for the bootstrap unless the owner wants one only as a marker after the npm approval succeeds. A tag is not required by the prepared workflow.
+5. Only after npm approval succeeds, the owner must create an immutable protected git tag for the exact approved commit. Configure tag protection/immutability in GitHub before relying on it. The tag is a public source-reference marker, never a publishing trigger. Do not create a tag for a rejected or abandoned stage.
 
 The local bootstrap does not produce CI-backed provenance. That limitation is expected for the first release because trusted publishing cannot exist before the package exists.
 
+## Prepare the protected GitHub environment
+
+Before the first trusted-publishing use, the owner must create a GitHub environment named exactly `npm-release` in the repository settings. Configure it before running the workflow:
+
+- restrict deployments to the `main` branch;
+- require appropriate human review before deployment;
+- do not add npm tokens or other persistent npm secrets to the environment;
+- keep any additional protection aligned with the owner-only release policy.
+
+Creating and protecting this environment is a GitHub repository administration action reserved to the owner. It cannot be proven by files in this repository alone.
+
 ## Configure trusted publishing after the first release
 
-After `0.1.0` exists in npm, configure GitHub Actions trusted publishing for staged publishing only. Conceptually:
+After `0.1.0` exists in npm and the `npm-release` environment is protected, configure GitHub Actions trusted publishing for staged publishing only. Conceptually:
 
 ```bash
-npm trust github @pepitoelchango/gin --repo Pepitoelchango/Gin --file publish.yml --allow-stage-publish
+npm trust github @pepitoelchango/gin --repo Pepitoelchango/Gin --file publish.yml --env npm-release --allow-stage-publish
 ```
 
 Do not grant `--allow-publish`. The intended relationship allows only `npm stage publish`; human approval with 2FA remains the final gate.
@@ -89,12 +100,24 @@ For each later release:
 1. Open a normal PR that updates `version` in `package.json` and `package-lock.json` plus `CHANGELOG.md`.
 2. Run the repository validation locally or in available automation.
 3. Merge the PR through the normal review process.
-4. Optionally create a git tag or GitHub release only as a human-readable marker after the corresponding npm stage is approved. Tags are not the publishing trigger.
-5. When GitHub Actions is available for the repository, run **Actions → publish** manually with `workflow_dispatch` on the exact intended ref.
-6. The workflow validates the checkout and runs only `npm stage publish`. It cannot publish directly.
-7. A human reviews the staged tarball and approves it on npm with 2FA.
+4. When GitHub Actions is available for the repository, run **Actions → publish** manually with `workflow_dispatch` while `main` is selected. The first validation step fails immediately if `GITHUB_REF` is not `refs/heads/main`, and the staging job also has `if: github.ref == 'refs/heads/main'`.
+5. The `validate` job runs without `id-token: write`: checkout, Node 24.22.3, npm 12.2.3, `npm ci`, lint, unit tests, browser dependencies/E2E, build, package lint, tarball creation, SHA-256 calculation and artifact upload.
+6. The `stage` job runs only after `validate`, in the protected `npm-release` environment, with `id-token: write` scoped to that job. It does not check out the repository or rerun tests. It downloads the artifact, verifies the exact tarball filename and SHA-256 passed through the `validate` job outputs, installs/verifies npm 12.2.3 and runs only `npm stage publish` on that validated tarball.
+7. A human reviews the staged tarball on npm and approves or rejects it with 2FA. The workflow never runs `npm publish`, `npm stage approve` or any automatic approval.
+8. Only after npm approval succeeds, the owner creates the immutable protected tag for the exact approved commit as described above. A rejected stage gets no tag.
 
 The workflow is deliberately manual. This avoids accidental publication and avoids conflict with the owner-only local bootstrap of `0.1.0`.
+
+## Source correspondence and release traceability
+
+The npm package intentionally includes these source/build correspondence inputs:
+
+- `engine/README.md`
+- `engine/versions.json`
+- `engine/wasm-vips-trim.patch`
+- `scripts/build-engine.sh`
+
+They identify the exact trimmed engine lineage without duplicating the large WASM binary or engine glue already present in `dist/lib/assets` and `dist/lib`. Together with the immutable protected post-approval tag, they let a consumer trace the tarball back to the exact public source/build inputs.
 
 ## Optional hardening after trusted publishing is verified
 

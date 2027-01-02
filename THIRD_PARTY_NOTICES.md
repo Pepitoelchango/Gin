@@ -31,12 +31,12 @@ Gin does not copy or adapt Sharp code. Sharp is used only as a development depen
 | mozjpeg | 0826579 | Mozilla and mozjpeg/libjpeg-turbo contributors | zlib, IJG and BSD 3-Clause | https://github.com/mozilla/mozjpeg | In `vips.wasm` |
 | zlib-ng | 2.3.3 | Jean-loup Gailly, Mark Adler and zlib-ng authors | zlib | https://github.com/zlib-ng/zlib-ng | In `vips.wasm` |
 
-## Development dependencies
+## Development and bundled JavaScript dependencies
 
 | Component | Version | Authors / attribution | License | Source | Use in Gin |
 |---|---:|---|---|---|---|
 | sharp | 0.35.6 | Lovell Fuller and contributors | Apache-2.0 | https://github.com/lovell/sharp | Development only: Gin-owned fixtures and Node comparison |
-| @img/colour | 1.1.0 | Heather Arthur, Josh Junon, Maxime Thirouin, Dyma Ywanov and LitoMore | MIT | https://github.com/lovell/colour | Resize background parsing; bundled into browser builds |
+| @img/colour | 1.1.0 | Heather Arthur, Josh Junon, Maxime Thirouin, Dyma Ywanov and LitoMore | MIT | https://github.com/lovell/colour | Resize background parsing; its code is bundled into the distributed browser builds |
 | @biomejs/biome | 2.6.12 | Biome Developers and Contributors | MIT OR Apache-2.0; the MIT option is included here | https://github.com/biomejs/biome | Development only: lint and formatting |
 | ssim.js | 3.5.0 | Oscar Bartra and contributors | MIT | https://github.com/obartra/ssim | Development only: perceptual regression validation |
 | publint | 0.3.25 | Bjorn Lu and publint contributors | MIT | https://github.com/publint/publint | Development only: npm package artifact lint |
@@ -44,7 +44,9 @@ Gin does not copy or adapt Sharp code. Sharp is used only as a development depen
 
 ## Complete license texts
 
-The complete texts read or copied from the indicated versions/sources are in `licenses/`:
+The complete texts read or copied from the indicated versions/sources are in `licenses/`. Inclusion of a text below is conservative notice preservation, not a claim that every corresponding component is distributed in Gin.
+
+### License texts for components distributed in the engine or package
 
 | License / project | File |
 |---|---|
@@ -52,35 +54,49 @@ The complete texts read or copied from the indicated versions/sources are in `li
 | GNU GPL v3 | `licenses/GPL-3.0.txt` |
 | GNU LGPL v3 | `licenses/LGPL-3.0.txt` |
 | wasm-vips MIT | `licenses/wasm-vips-MIT.txt` |
-| sharp Apache-2.0 | `licenses/sharp-Apache-2.0.txt` |
 | @img/colour MIT | `licenses/img-colour-MIT.md` |
-| Biome MIT | `licenses/biome-MIT.txt` |
-| ssim.js MIT | `licenses/ssimjs-MIT.txt` |
-| publint MIT | `licenses/publint-MIT.txt` |
-| @arethetypeswrong/cli MIT | `licenses/arethetypeswrong-cli-MIT.txt` |
-| aom BSD 2-Clause | `licenses/aom-BSD-2-Clause.txt` |
-| Alliance for Open Media Patent License 1.0 | `licenses/aom-patent-license-1.0.txt` |
-| brotli MIT | `licenses/brotli-MIT.txt` |
-| cgif MIT | `licenses/cgif-MIT.txt` |
 | Emscripten MIT/NCSA | `licenses/emscripten-MIT-NCSA.txt` |
 | expat MIT | `licenses/expat-MIT.txt` |
 | glib LGPLv2.1+ upstream | `licenses/glib-LGPL-2.1-or-later.txt` |
 | libexif LGPLv2.1+ upstream | `licenses/libexif-LGPL-2.1-or-later.txt` |
 | libffi MIT | `licenses/libffi-MIT.txt` |
-| libheif LGPL/MIT | `licenses/libheif-LGPL-MIT.txt` |
 | highway Apache-2.0/BSD 3-Clause | `licenses/highway-Apache-BSD.txt` |
-| libimagequant BSD 2-Clause | `licenses/libimagequant-BSD-2-Clause.txt` |
-| libjxl BSD 3-Clause | `licenses/libjxl-BSD-3-Clause.txt` |
 | lcms MIT | `licenses/lcms-MIT.txt` |
 | mozjpeg zlib/IJG/BSD | `licenses/mozjpeg-licenses.md` |
 | libpng | `licenses/libpng-license.txt` |
+| libvips LGPLv2.1+ upstream | `licenses/libvips-LGPL-2.1-or-later.txt` |
+| libwebp BSD 3-Clause | `licenses/libwebp-BSD-3-Clause.txt` |
+| zlib-ng zlib | `licenses/zlib-ng-zlib.txt` |
+
+### License texts for development dependencies
+
+These dependencies are used for tests, fixtures, comparisons, linting or package validation. They are not runtime dependencies of the browser package.
+
+| License / project | File |
+|---|---|
+| sharp Apache-2.0 | `licenses/sharp-Apache-2.0.txt` |
+| Biome MIT | `licenses/biome-MIT.txt` |
+| ssim.js MIT | `licenses/ssimjs-MIT.txt` |
+| publint MIT | `licenses/publint-MIT.txt` |
+| @arethetypeswrong/cli MIT | `licenses/arethetypeswrong-cli-MIT.txt` |
+
+### License texts retained only for upstream reference
+
+The trimmed engine omits these components. Their license texts are retained conservatively as upstream reference material because they appeared in the wasm-vips dependency lineage; their presence here does not mean the corresponding component is distributed in Gin's engine.
+
+| License / project | File |
+|---|---|
+| aom BSD 2-Clause | `licenses/aom-BSD-2-Clause.txt` |
+| Alliance for Open Media Patent License 1.0 | `licenses/aom-patent-license-1.0.txt` |
+| brotli MIT | `licenses/brotli-MIT.txt` |
+| cgif MIT | `licenses/cgif-MIT.txt` |
+| libheif LGPL/MIT | `licenses/libheif-LGPL-MIT.txt` |
+| libimagequant BSD 2-Clause | `licenses/libimagequant-BSD-2-Clause.txt` |
+| libjxl BSD 3-Clause | `licenses/libjxl-BSD-3-Clause.txt` |
 | resvg MIT | `licenses/resvg-MIT.txt` |
 | libtiff | `licenses/libtiff-license.md` |
 | libultrahdr MIT/Apache-2.0 | `licenses/libultrahdr-MIT-Apache.txt` |
-| libvips LGPLv2.1+ upstream | `licenses/libvips-LGPL-2.1-or-later.txt` |
-| libwebp BSD 3-Clause | `licenses/libwebp-BSD-3-Clause.txt` |
 | libnsgif MIT | `licenses/libnsgif-MIT.txt` |
-| zlib-ng zlib | `licenses/zlib-ng-zlib.txt` |
 
 ## LGPL, corresponding source and replaceable WASM file
 
@@ -100,7 +116,7 @@ The exact upstream reference for the distributed build inputs is wasm-vips tag `
 - glib source: https://gitlab.gnome.org/GNOME/glib/-/tree/2.91.0
 - libexif source: https://github.com/libexif/libexif/tree/libexif-0_6_26-release
 
-These references identify the corresponding source and the scripts/flags used for the exact distributed binary lineage. Gin does not need to host source tarballs because upstream hosts them publicly.
+These references identify the corresponding source and the scripts/flags used for the exact distributed binary lineage. The npm package also carries `engine/README.md`, `engine/versions.json`, `engine/wasm-vips-trim.patch` and `scripts/build-engine.sh` as source/build correspondence inputs. Gin does not need to host source tarballs because upstream hosts them publicly. After the owner approves each npm release, the owner must create an immutable protected git tag for the exact approved commit as the public source-reference marker; the tag must not exist before approval and is not a publishing trigger.
 
 To replace the binary with another compatible wasm-vips/libvips build:
 

@@ -374,7 +374,7 @@ The build uses relative paths (`base: './'`). The demo uses runtime assets in `d
 - `THIRD_PARTY_NOTICES.md`;
 - the complete `licenses/` directory, with a generated HTML index.
 
-The demo includes a visible **Licenses** link to `./licenses/`, also verified under a subpath. In the npm package artifact, `LICENSE`, `README.md`, `THIRD_PARTY_NOTICES.md` and the complete `licenses/` directory are selected at the package root; the generated wasm-vips notices also remain beside the library under `dist/lib/vips/`.
+The demo includes a visible **Licenses** link to `./licenses/`, also verified under a subpath. In the npm package artifact, `LICENSE`, `README.md`, `THIRD_PARTY_NOTICES.md`, the complete `licenses/` directory and the engine source/build correspondence inputs (`engine/README.md`, `engine/versions.json`, `engine/wasm-vips-trim.patch`, `scripts/build-engine.sh`) are selected at their repository paths; the generated wasm-vips notices also remain beside the library under `dist/lib/vips/`.
 
 Applications that distribute Gin to end users are responsible for exposing these notices. The recommended approach is to copy the package `licenses/` directory or link prominently to `THIRD_PARTY_NOTICES.md` and the license index.
 

@@ -5,23 +5,81 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
-  stage:
-    runs-on: ubuntu-latest
+  validate:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      tarball_name: ${{ steps.tarball.outputs.tarball_name }}
+      tarball_sha256: ${{ steps.tarball.outputs.tarball_sha256 }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - name: Require the main branch
+        run: test "$GITHUB_REF" = 'refs/heads/main'
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: '24'
+          node-version: '24.22.3'
           registry-url: 'https://registry.npmjs.org'
           package-manager-cache: false
+      - run: npm install -g npm@12.2.3 --ignore-scripts
+      - run: test "$(npm --version)" = '12.2.3'
       - run: npm ci
-      - run: npm install -g npm@12.2.3
       - run: npm run lint
       - run: npm test
       - run: npx playwright install-deps chromium firefox webkit
       - run: npm run test:e2e
+      - run: npm run build
       - run: npm run lint:package
-      - run: npm stage publish
+      - name: Pack and hash the release tarball
+        id: tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf .release-pack
+          mkdir -p .release-pack
+          pack_output="$(npm pack --pack-destination .release-pack)"
+          tarball_name="$(printf '%s\n' "$pack_output" | tail -n 1)"
+          test -f ".release-pack/$tarball_name"
+          tarball_sha256="$(sha256sum ".release-pack/$tarball_name" | awk '{print $1}')"
+          printf 'tarball_name=%s\n' "$tarball_name" >> "$GITHUB_OUTPUT"
+          printf 'tarball_sha256=%s\n' "$tarball_sha256" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: npm-release-tarball
+          path: .release-pack/${{ steps.tarball.outputs.tarball_name }}
+          retention-days: 1
+          if-no-files-found: error
+
+  stage:
+    needs: validate
+    if: github.ref == 'refs/heads/main'
+    environment: npm-release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: npm-release-tarball
+      - name: Verify the validated tarball
+        shell: bash
+        env:
+          EXPECTED_TARBALL: ${{ needs.validate.outputs.tarball_name }}
+          EXPECTED_SHA256: ${{ needs.validate.outputs.tarball_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 1
+          test -f "./$EXPECTED_TARBALL"
+          actual_sha256="$(sha256sum "./$EXPECTED_TARBALL" | awk '{print $1}')"
+          test "$actual_sha256" = "$EXPECTED_SHA256"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.22.3'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+      - run: npm install -g npm@12.2.3 --ignore-scripts
+      - run: test "$(npm --version)" = '12.2.3'
+      - run: npm stage publish "./${{ needs.validate.outputs.tarball_name }}"
