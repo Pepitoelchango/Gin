@@ -1,6 +1,7 @@
 import color from '@img/colour';
 import { GinError } from './errors.js';
 
+/** Fixed, gravity or smart-crop position used by cover/contain resize. */
 export type CoverPosition =
   | 'centre'
   | 'center'
@@ -23,8 +24,11 @@ export type CoverPosition =
   | 'entropy'
   | 'attention';
 
+/** Position accepted by resize. Currently the same union as `CoverPosition`. */
 export type ResizePosition = CoverPosition;
+/** Resize fitting mode: proportional inside/outside, crop cover, canvas contain or independent-axis fill. */
 export type ResizeFit = 'inside' | 'cover' | 'contain' | 'fill' | 'outside';
+/** Canvas colour for contain resize: a CSS colour string or RGB object with alpha in the 0-1 range. */
 export type ResizeBackground = string | { r: number; g: number; b: number; alpha?: number };
 
 export const coverPositionValues: Record<CoverPosition, number> = {

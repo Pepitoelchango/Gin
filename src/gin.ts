@@ -16,37 +16,72 @@ import type {
 import { normalizeCoverPosition, normalizeResizeBackground, type ResizeBackground, type ResizeFit, type ResizePosition } from './resize.js';
 import workerEntryUrl from './worker.ts?worker&url';
 
-export type { MetadataResult, OutputFormat, RotationAngle } from './messages.js';
+export type { MetadataResult, OutputFormat, ProgressStage, RotationAngle } from './messages.js';
 export type { CoverPosition, ResizeBackground, ResizeFit, ResizePosition } from './resize.js';
 
+/** Image bytes accepted by Gin. `File` is a `Blob`, so browser file inputs can be passed directly. */
 export type GinInput = File | Blob | ArrayBuffer | Uint8Array;
 
+/** Options for warming the worker pool before the first image operation. */
 export interface PreheatOptions {
-  /** How long an idle preheated worker may remain available before normal recycling. */
+  /** How long an idle preheated worker may remain available before normal recycling, in milliseconds. The default is 30,000. */
   holdMs?: number;
+  /** Maximum total time allowed for engine download, compilation, worker startup and warmup, in milliseconds. The default is 10,000. */
   timeoutMs?: number;
 }
 
+/** Progress notification for one image operation. */
 export interface GinProgress {
+  /** Current operation phase: `queued`, `decoding`, `processing` or `encoding`. */
   stage: ProgressStage;
 }
 
+/** Per-operation options accepted by the advanced `gin()` builder. */
 export interface GinOptions {
-  /** Decode and export all frames of an animated WebP when writing WebP. The default is true; false keeps only the first frame. */
+  /**
+   * Preserve every frame when an animated WebP input is written as WebP. The default is `true`.
+   * `false` keeps only the first frame. JPEG and PNG output always use the first frame.
+   */
   animated?: boolean;
-  /** Legacy alias for limitInputPixels. */
+  /** Legacy alias for `limitInputPixels`. Prefer `limitInputPixels` in new code. */
   maxPixels?: number;
+  /**
+   * Maximum input raster pixels. The default is 40,000,000. Animated WebP preserved as WebP counts all frames;
+   * first-frame output counts one frame, and `validate()` counts all frames. Set to `false` only for trusted input.
+   */
   limitInputPixels?: number | false;
-  /** Maximum raster pixels produced by an output pipeline, counting every preserved animation frame. Set false to disable it. */
+  /**
+   * Maximum output raster pixels. The default is 40,000,000. Animated WebP preserved as WebP counts every frame;
+   * first-frame output counts one frame, and cover resize conservatively includes the pre-crop resize raster.
+   * Set to `false` only for trusted input and intentional very large output.
+   */
   limitOutputPixels?: number | false;
+  /**
+   * Total per-operation deadline in milliseconds. The default is 10,000. It covers input materialization,
+   * initial WASM download/compilation, queue waiting and active worker execution. Expiry before start or in queue
+   * rejects without terminating a healthy worker; expiry while active terminates that worker.
+   */
   timeoutMs?: number;
+  /** Cancellation signal. Aborting rejects with `GIN_CANCELLED`; active work terminates its worker, while queued work is removed. */
   signal?: AbortSignal;
+  /** Progress callback for this operation. Exceptions thrown by the callback are ignored. */
   onProgress?: (progress: GinProgress) => void;
+  /**
+   * Transfer input ownership instead of copying when possible. For an exact non-shared `Uint8Array` or an `ArrayBuffer`,
+   * `true` transfers the backing buffer to the worker and neuters the caller's buffer. Blob/File inputs are copied through
+   * `arrayBuffer()` and are not neutered. The default is `false`.
+   */
   transfer?: boolean;
 }
 
+/** Resize resampling kernel used by the final resize pass. */
+export type ResizeKernel = 'lanczos3' | 'lanczos2' | 'mks2013' | 'mks2021';
+
+/** Options for `resize()`. At least one of `width` and `height` is required. */
 export interface ResizeOptions {
+  /** Target width in pixels. Must be a positive integer when present. */
   width?: number;
+  /** Target height in pixels. Must be a positive integer when present. */
   height?: number;
   /**
    * How to fit the requested dimensions: proportional `inside` (default) and `outside`, proportional
@@ -55,84 +90,207 @@ export interface ResizeOptions {
   fit?: ResizeFit;
   /**
    * Crop or embed position used with `fit: 'cover'` or `fit: 'contain'`. The default is `centre`; `center` is an exact alias.
-   * CSS-like positions (`top`, `right top`, `right`, `right bottom`, `bottom`, `left bottom`,
-   * `left`, `left top`) and gravity names (`north` through `northwest`) map to the same positions.
-   * Dynamic `entropy` and `attention` strategies only affect `fit: 'cover'` cropping.
+   * CSS-like positions and gravity names map to fixed positions. Dynamic `entropy` and `attention` strategies only affect
+   * `fit: 'cover'` cropping and cannot crop preserved multipage animated WebP unless the crop is a no-op.
    */
   position?: ResizePosition;
   /** Canvas colour used with `fit: 'contain'`; CSS colour strings and `{ r, g, b, alpha }` objects are accepted. Alpha is 0-1 and the default is opaque black. */
   background?: ResizeBackground;
+  /** Prevent output dimensions from exceeding the input dimensions along the resize scale. The default is `false` in the builder and `true` in `processImage()`. */
   withoutEnlargement?: boolean;
   /**
-   * Resampling kernel for the final resize pass. `lanczos3` is the default and a sharp traditional
-   * kernel but can overshoot around hard edges; `lanczos2` is softer with lower overshoot; `mks2013`
-   * is sharp with slight built-in sharpening; `mks2021` is spectrally flatter but can show Gibbs
-   * ringing at sharp edges. Ringing, sharpening and retained detail can indirectly change compressed
-   * byte size. The kernel is ignored when JPEG/WebP decode-time reduction already produces exactly
-   * the requested dimensions. The documented kernel comparison outputs were byte-identical in
-   * Chromium, Firefox and WebKit.
+   * Resampling kernel for the final resize pass. `lanczos3` is the default and a sharp traditional kernel but can overshoot around hard edges;
+   * `lanczos2` is softer with lower overshoot; `mks2013` is sharp with slight built-in sharpening; `mks2021` is spectrally flatter but can show
+   * Gibbs ringing at sharp edges. The kernel is ignored when JPEG/WebP decode-time reduction already produces exactly the requested dimensions.
    */
-  kernel?: 'lanczos3' | 'lanczos2' | 'mks2013' | 'mks2021';
+  kernel?: ResizeKernel;
 }
 
+/** Shared lossy encoder options. */
 export interface FormatOptions {
+  /** Encoder quality as an integer from 1 to 100. When omitted, the encoder default is used. */
   quality?: number;
 }
 
+/** JPEG encoder options. Selecting a format resets options belonging to any previously selected format. */
 export interface JpegOptions extends FormatOptions {
+  /** Optimize Huffman coding tables when true. When omitted, the encoder default is used. */
   optimizeCoding?: boolean;
 }
 
+/** PNG row filter strategy. */
 export type PngFilter = 'none' | 'sub' | 'up' | 'avg' | 'paeth' | 'all';
 
+/** PNG encoder options. Selecting a format resets options belonging to any previously selected format. */
 export interface PngOptions {
+  /** zlib compression level as an integer from 0 to 9. When omitted, the encoder default is used. */
   compression?: number;
+  /** PNG row filter strategy. When omitted, the encoder default is used. */
   filter?: PngFilter;
 }
 
+/** WebP encoder options. Selecting a format resets options belonging to any previously selected format. */
 export interface WebpOptions extends FormatOptions {
+  /** Encoding effort as an integer from 0 to 6. Higher values spend more CPU for compression. When omitted, the encoder default is used. */
   effort?: number;
 }
 
+/** Binary output and logical per-frame dimensions. */
 export interface BufferResult {
+  /** Encoded image bytes, owned by the caller. */
   data: Uint8Array;
+  /** Logical output width of one frame in pixels. */
   width: number;
+  /** Logical output height of one frame in pixels, not the internal vertical strip height of an animation. */
   height: number;
+  /** Actual encoded output format. */
   format: OutputFormat;
 }
 
+/** Blob output and logical per-frame dimensions. */
 export interface BlobResult {
+  /** Encoded image as a Blob with the MIME type matching `format`. */
   data: Blob;
+  /** Logical output width of one frame in pixels. */
   width: number;
+  /** Logical output height of one frame in pixels, not the internal vertical strip height of an animation. */
   height: number;
+  /** Actual encoded output format. */
   format: OutputFormat;
 }
 
+/** Options for the simple `processImage()` API. */
 export interface ProcessImageOptions {
-  /** Decode and export all frames of an animated WebP when writing WebP. The default is true; false keeps only the first frame. */
+  /** Preserve every frame when an animated WebP input is written as WebP. The default is `true`; `false` keeps only the first frame. */
   animated?: boolean;
+  /** Target width in pixels, fitted proportionally with `inside` behavior. */
   width?: number;
+  /** Target height in pixels, fitted proportionally with `inside` behavior. */
   height?: number;
+  /** Prevent enlargement in the simple resize. The default is `true`. */
   withoutEnlargement?: boolean;
+  /** Output format. The default is `jpeg`. */
   format?: OutputFormat;
+  /** JPEG/WebP encoder quality as an integer from 1 to 100. PNG ignores this simple option. */
   quality?: number;
+  /** Maximum input raster pixels. The default is 40,000,000; set `false` only for trusted input. */
   limitInputPixels?: number | false;
-  /** Maximum raster pixels produced by an output pipeline, counting every preserved animation frame. Set false to disable it. */
+  /** Maximum output raster pixels, counting every preserved animation frame. The default is 40,000,000; set `false` only for trusted input. */
   limitOutputPixels?: number | false;
+  /** Total per-operation deadline in milliseconds, including input materialization, initial WASM compilation, queue waiting and execution. The default is 10,000. */
   timeoutMs?: number;
+  /** Cancellation signal. Aborting rejects the operation with `GIN_CANCELLED`. */
   signal?: AbortSignal;
+  /** Progress callback for this operation. Exceptions thrown by the callback are ignored. */
   onProgress?: (progress: GinProgress) => void;
+  /** Transfer input ownership when possible instead of copying. The default is `false`; see `GinOptions.transfer` for exact neutering behavior. */
   transfer?: boolean;
 }
 
+/** Batch progress after one input finishes successfully. */
 export interface BatchProgress {
+  /** Number of inputs completed successfully so far. */
   completed: number;
+  /** Total number of inputs in the batch. */
   total: number;
+  /** Zero-based index of the input that just completed. */
   index: number;
 }
 
+/** Options for `processBatch()`. Image options apply to every input. */
 export interface ProcessBatchOptions extends ProcessImageOptions {
+  /** Callback invoked after successful inputs. It is not invoked for the first failed input; exceptions thrown by the callback are ignored. */
   onBatchProgress?: (progress: BatchProgress) => void;
+}
+
+/**
+ * Chainable image-processing pipeline returned by `gin()`.
+ *
+ * Configuration methods return the same pipeline. Terminal methods (`metadata`, `validate`, `toBuffer` and `toBlob`)
+ * each materialize the input independently and run one bounded worker operation.
+ */
+export interface GinPipeline {
+  /**
+   * Rotate clockwise by a right angle, or apply automatic EXIF orientation when `angle` is omitted.
+   * Automatic orientation is treated as the initial operation; an explicit rotation follows it and its position
+   * relative to `resize()` follows the chain order.
+   *
+   * @param angle Optional clockwise angle: 90, 180 or 270 degrees. An explicit angle may be used only once per pipeline.
+   * @returns The same pipeline for chaining.
+   * @throws {GinError} `GIN_INPUT_TYPE` synchronously when the angle is invalid or repeated.
+   */
+  rotate(angle?: RotationAngle): GinPipeline;
+  /**
+   * Configure the resize operation. At least one of `width` and `height` is required. The default fit is `inside`,
+   * the default position is `centre`, the default contain background is opaque black, builder pipelines allow
+   * enlargement by default and the default kernel is `lanczos3`. Calling `resize()` again replaces the previous resize.
+   *
+   * @param options Target dimensions plus fit, position, background, enlargement rule and resampling kernel.
+   * @returns The same pipeline for chaining.
+   * @throws {GinError} `GIN_INPUT_TYPE` synchronously when dimensions, fit, position, background or kernel are invalid.
+   */
+  resize(options: ResizeOptions): GinPipeline;
+  /**
+   * Select JPEG output. Calling any format method resets encoder options belonging to previously selected formats.
+   * JPEG output uses the first frame of an animation and strips privacy metadata.
+   *
+   * @param options Optional quality (integer 1-100) and Huffman table optimization. Encoder defaults apply when omitted.
+   * @returns The same pipeline for chaining.
+   * @throws {GinError} `GIN_INPUT_TYPE` synchronously when an option has the wrong type or range.
+   */
+  jpeg(options?: JpegOptions): GinPipeline;
+  /**
+   * Select PNG output. Calling any format method resets encoder options belonging to previously selected formats.
+   * PNG preserves alpha, uses the first frame of an animation and strips privacy metadata.
+   *
+   * @param options Optional zlib compression level (integer 0-9) and row filter strategy. Encoder defaults apply when omitted.
+   * @returns The same pipeline for chaining.
+   * @throws {GinError} `GIN_INPUT_TYPE` synchronously when an option has the wrong type or range.
+   */
+  png(options?: PngOptions): GinPipeline;
+  /**
+   * Select WebP output. Calling any format method resets encoder options belonging to previously selected formats.
+   * Animated WebP input is preserved as multipage WebP by default; `animated: false` keeps only the first frame.
+   *
+   * @param options Optional quality (integer 1-100) and encoding effort (integer 0-6). Encoder defaults apply when omitted.
+   * @returns The same pipeline for chaining.
+   * @throws {GinError} `GIN_INPUT_TYPE` synchronously when an option has the wrong type or range.
+   */
+  webp(options?: WebpOptions): GinPipeline;
+  /**
+   * Read input format and logical per-frame metadata without producing output pixels. This is not a complete
+   * validation pass and can accept a truncated or otherwise damaged image whose header is readable.
+   *
+   * @returns Detected format, logical dimensions, page count and animation flag.
+   * @throws {GinError} Rejects with `GIN_NO_CROSS_ORIGIN_ISOLATED`, `GIN_INPUT_TYPE`, `GIN_FORMAT`, `GIN_DECODE`,
+   * `GIN_PIXEL_LIMIT`, `GIN_TIMEOUT`, `GIN_CANCELLED` or `GIN_ENGINE`.
+   */
+  metadata(): Promise<MetadataResult>;
+  /**
+   * Fully decode the input, including every frame of an animation, without encoding output. Input pixel limiting counts
+   * all frames for this operation.
+   *
+   * @returns Detected format, logical dimensions, page count and animation flag when decoding succeeds.
+   * @throws {GinError} Rejects with `GIN_NO_CROSS_ORIGIN_ISOLATED`, `GIN_INPUT_TYPE`, `GIN_FORMAT`, `GIN_DECODE`,
+   * `GIN_PIXEL_LIMIT`, `GIN_TIMEOUT`, `GIN_CANCELLED` or `GIN_ENGINE`.
+   */
+  validate(): Promise<MetadataResult>;
+  /**
+   * Process and encode the image. The default output format is JPEG. Input bytes are materialized independently for
+   * each terminal call, and the operation is bounded by the pipeline timeout/cancellation/limits.
+   *
+   * @returns Owned encoded bytes, logical per-frame dimensions and the actual output format.
+   * @throws {GinError} Rejects with any public `GinErrorCode`; `GIN_OUTPUT_PIXEL_LIMIT` applies only to processing output.
+   */
+  toBuffer(): Promise<BufferResult>;
+  /**
+   * Process and encode the image like `toBuffer()`, then copy the encoded bytes into a Blob whose MIME type matches
+   * the actual output format.
+   *
+   * @returns Encoded Blob, logical per-frame dimensions and the actual output format.
+   * @throws {GinError} Rejects with the same operation errors as `toBuffer()`.
+   */
+  toBlob(): Promise<BlobResult>;
 }
 
 const DEFAULT_LIMIT_INPUT_PIXELS = 40_000_000;
@@ -735,6 +893,16 @@ async function executeInWorker(
   });
 }
 
+/**
+ * Download and compile the engine and initialize one worker before the first image operation.
+ * The warm worker is held for `holdMs` milliseconds unless normal recycling requires it earlier. Preheating keeps
+ * WASM memory resident and is optional; normal operations initialize lazily without it.
+ *
+ * @param options Warm worker hold time and total initialization deadline in milliseconds.
+ * @returns A promise resolved after the warm worker is ready.
+ * @throws {GinError} Rejects with `GIN_NO_CROSS_ORIGIN_ISOLATED` when isolation is missing, `GIN_INPUT_TYPE` for invalid
+ * options, `GIN_TIMEOUT` when its deadline expires or `GIN_ENGINE` when engine initialization fails.
+ */
 export async function preheat(options: PreheatOptions = {}): Promise<void> {
   const startedAt = Date.now();
   assertBrowserSupport();
@@ -823,7 +991,7 @@ function normalizePngFilter(filter: PngFilter | undefined): number | undefined {
   return value;
 }
 
-class GinPipeline {
+class GinPipelineImpl implements GinPipeline {
   private autorotate = false;
   private rotationAngle: RotationAngle | undefined;
   private rotationOrder: number | undefined;
@@ -1110,6 +1278,17 @@ function processResult(response: WorkerProcessSuccess): BufferResult {
   };
 }
 
+/**
+ * Process one image with the simple API: automatic EXIF orientation, optional proportional inside resize,
+ * output format selection and Blob output. It uses the same worker pipeline, limits, timeout, cancellation,
+ * progress and transfer semantics as the advanced builder.
+ *
+ * @param input File, Blob, ArrayBuffer or Uint8Array containing JPEG, PNG or WebP bytes.
+ * @param options Resize dimensions, output format/quality and operation controls; defaults are documented on each field.
+ * @returns Encoded Blob, logical per-frame dimensions and the actual output format.
+ * @throws {GinError} Rejects with any public `GinErrorCode` depending on validation, decoding, limits, cancellation,
+ * timeout or engine execution.
+ */
 export async function processImage(input: GinInput, options: ProcessImageOptions = {}): Promise<BlobResult> {
   const format = options.format ?? 'jpeg';
   if (format !== 'jpeg' && format !== 'png' && format !== 'webp') {
@@ -1167,6 +1346,16 @@ export async function processImage(input: GinInput, options: ProcessImageOptions
   return pipeline.toBlob();
 }
 
+/**
+ * Process multiple inputs with bounded parallel lanes and return results in input order.
+ * After the first failure no new inputs are started, in-flight lanes are cancelled and the returned promise
+ * rejects with that first failure after those lanes settle. Cancelling the batch signal propagates the same way.
+ *
+ * @param inputs Array of File, Blob, ArrayBuffer or Uint8Array inputs. An empty array resolves to an empty array.
+ * @param options Simple image options applied to every input plus optional batch progress.
+ * @returns Encoded Blob results in the same order as `inputs`.
+ * @throws {GinError} Rejects with the first operation failure or `GIN_INPUT_TYPE` for invalid batch arguments.
+ */
 export async function processBatch(inputs: readonly GinInput[], options: ProcessBatchOptions = {}): Promise<BlobResult[]> {
   if (!Array.isArray(inputs)) {
     throw new GinError('GIN_INPUT_TYPE', 'processBatch inputs must be an array.');
@@ -1229,6 +1418,15 @@ export async function processBatch(inputs: readonly GinInput[], options: Process
   return results;
 }
 
+/**
+ * Create an advanced chainable pipeline for one image input.
+ * Configuration is cheap; no input bytes are materialized and no worker starts until a terminal method is called.
+ *
+ * @param input File, Blob, ArrayBuffer or Uint8Array containing JPEG, PNG or WebP bytes.
+ * @param options Per-operation animated behavior, pixel limits, timeout, cancellation, progress and transfer controls.
+ * @returns A public chainable pipeline. The concrete class and constructor are internal implementation details.
+ * @throws {GinError} `GIN_INPUT_TYPE` synchronously when constructor options have invalid types or ranges.
+ */
 export default function gin(input: GinInput, options: GinOptions = {}): GinPipeline {
-  return new GinPipeline(input, options);
+  return new GinPipelineImpl(input, options);
 }

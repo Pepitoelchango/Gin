@@ -31,7 +31,13 @@ describe('npm package publication metadata', () => {
 
   it('packs the exact WASM source and build correspondence inputs', () => {
     expect(packageJson.files).toEqual(
-      expect.arrayContaining(['./engine/README.md', './engine/versions.json', './engine/wasm-vips-trim.patch', './scripts/build-engine.sh'])
+      expect.arrayContaining([
+        './docs/INTEGRATION.md',
+        './engine/README.md',
+        './engine/versions.json',
+        './engine/wasm-vips-trim.patch',
+        './scripts/build-engine.sh'
+      ])
     );
   });
 });

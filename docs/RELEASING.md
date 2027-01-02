@@ -44,7 +44,7 @@ Trusted publishing cannot be configured before the package exists in npm, and `n
    npm run test:e2e
    ```
 
-   Inspect the dry-run tarball contents before continuing. It must contain `dist/lib`, license files, third-party notices, `README.md`, `LICENSE`, and the WASM source/build correspondence inputs `engine/README.md`, `engine/versions.json`, `engine/wasm-vips-trim.patch` and `scripts/build-engine.sh`.
+   Inspect the dry-run tarball contents before continuing. It must contain `dist/lib`, `docs/INTEGRATION.md`, license files, third-party notices, `README.md`, `LICENSE`, and the WASM source/build correspondence inputs `engine/README.md`, `engine/versions.json`, `engine/wasm-vips-trim.patch` and `scripts/build-engine.sh`.
 
 3. Only when the owner intentionally decides to publish, run:
 

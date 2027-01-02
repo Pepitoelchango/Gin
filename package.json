@@ -61,6 +61,7 @@
   },
   "files": [
     "dist/lib",
+    "./docs/INTEGRATION.md",
     "licenses",
     "./THIRD_PARTY_NOTICES.md",
     "./engine/README.md",
