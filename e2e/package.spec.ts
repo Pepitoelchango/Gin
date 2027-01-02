@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { expect, test } from '@playwright/test';
 import sharp from 'sharp';
 
@@ -61,5 +61,6 @@ test('package entrypoint processes through dist assets byte-for-byte like sharp'
   const paths = requests.map((request) => new URL(request).pathname);
   expect(paths.some((requestPath) => requestPath.startsWith('/lib/assets/') && requestPath.endsWith('.js'))).toBe(true);
   expect(paths.some((requestPath) => requestPath.startsWith('/lib/assets/') && requestPath.endsWith('.wasm'))).toBe(true);
-  expect(paths.some((requestPath) => /vips-es6-[^/]+\.js$/.test(requestPath))).toBe(false);
+  const packageAssets = await readdir('dist/lib/assets');
+  expect(packageAssets.some((file) => /^vips-es6-.+\.js$/.test(file))).toBe(true);
 });
