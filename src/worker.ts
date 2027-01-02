@@ -61,7 +61,7 @@ interface VipsEngine {
 
 interface VipsConfig {
   dynamicLibraries: string[];
-  mainScriptUrlOrBlob?: string;
+  mainScriptUrlOrBlob: string | Blob;
   instantiateWasm?: (imports: WebAssembly.Imports, receive: (instance: WebAssembly.Instance, module: WebAssembly.Module) => void) => void;
 }
 
@@ -80,10 +80,10 @@ interface InspectedImage {
 const scope = globalThis as unknown as WorkerScope;
 let enginePromise: Promise<VipsEngine> | null = null;
 let engineMemory: WebAssembly.Memory | null = null;
-// Pthreads need only the self-contained engine glue. In development, point them at the physical
-// glue instead of Gin's module-worker graph, which WebKit rejects in nested workers under COEP.
-// Production uses the glue asset referenced by Emscripten's own fallback path.
-const engineGlueUrl = import.meta.env.DEV ? new URL(/* @vite-ignore */ '../engine/vips-es6.js', import.meta.url).href : null;
+// Development pthreads need only the self-contained engine glue. Loading Gin's whole worker
+// there would pull Vite's module graph into nested workers, which WebKit rejects under COEP.
+// Production keeps using the self-contained application worker bundle for pthreads.
+const developmentEngineGlueUrl = import.meta.env.DEV ? new URL(/* @vite-ignore */ '../engine/vips-es6.js', import.meta.url) : null;
 
 function findImportedMemory(value: unknown, seen = new Set<object>()): WebAssembly.Memory | null {
   if (value instanceof WebAssembly.Memory) {
@@ -108,10 +108,15 @@ async function loadEngine(wasmModule: WebAssembly.Module | null): Promise<VipsEn
     promise = (async () => {
       try {
         const config: VipsConfig = {
-          dynamicLibraries: []
+          dynamicLibraries: [],
+          mainScriptUrlOrBlob: globalThis.location.href
         };
-        if (engineGlueUrl !== null) {
-          config.mainScriptUrlOrBlob = engineGlueUrl;
+        if (developmentEngineGlueUrl !== null) {
+          const glueResponse = await fetch(developmentEngineGlueUrl);
+          if (!glueResponse.ok) {
+            throw new Error(`The engine glue could not be loaded (${glueResponse.status}).`);
+          }
+          config.mainScriptUrlOrBlob = await glueResponse.blob();
         }
         if (wasmModule !== null) {
           config.instantiateWasm = (imports, receive) => {

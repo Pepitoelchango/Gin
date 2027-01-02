@@ -1,5 +1,19 @@
+import { readdirSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
+
+function removeUnusedEngineGlue() {
+  return {
+    name: 'gin-package-remove-unused-engine-glue',
+    closeBundle() {
+      for (const file of readdirSync('dist/lib/assets')) {
+        if (/^vips-es6-.+\.js$/.test(file)) {
+          rmSync(`dist/lib/assets/${file}`);
+        }
+      }
+    }
+  };
+}
 
 export default defineConfig({
   base: './',
@@ -25,5 +39,6 @@ export default defineConfig({
         entryFileNames: 'gin.js'
       }
     }
-  }
+  },
+  plugins: [removeUnusedEngineGlue()]
 });

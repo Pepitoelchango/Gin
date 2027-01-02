@@ -1,4 +1,4 @@
-import { cpSync, readdirSync, writeFileSync } from 'node:fs';
+import { cpSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
 
@@ -50,6 +50,19 @@ ${items}
   };
 }
 
+function removeUnusedEngineGlue() {
+  return {
+    name: 'gin-remove-unused-engine-glue',
+    closeBundle() {
+      for (const file of readdirSync('dist/assets')) {
+        if (/^vips-es6-.+\.js$/.test(file)) {
+          rmSync(`dist/assets/${file}`);
+        }
+      }
+    }
+  };
+}
+
 export default defineConfig({
   base: './',
   server: {
@@ -65,7 +78,7 @@ export default defineConfig({
     }
   },
   optimizeDeps: {
-    // Keep worker module imports prebundled in development; pthreads use the physical glue separately.
+    // Keep worker module imports prebundled in development for WebKit's COEP module-worker behavior.
     include: ['gin-engine', 'gin-output-limit']
   },
   worker: {
@@ -80,7 +93,7 @@ export default defineConfig({
       }
     }
   },
-  plugins: [copyLicenses()],
+  plugins: [copyLicenses(), removeUnusedEngineGlue()],
   test: {
     include: ['src/**/*.test.ts', 'scripts/**/*.test.mjs']
   }

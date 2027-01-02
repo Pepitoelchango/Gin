@@ -1,4 +1,4 @@
-import { readdir, readFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
@@ -124,8 +124,7 @@ test('build served from a subpath processes a real image', async ({ page }) => {
     expect(paths.some((requestPath) => requestPath.startsWith('/assets/'))).toBe(false);
     expect(paths.some((requestPath) => requestPath.startsWith(`${PREFIX}assets/`))).toBe(true);
     expect(paths.some((requestPath) => requestPath.startsWith(`${PREFIX}assets/`) && requestPath.endsWith('.wasm'))).toBe(true);
-    const demoAssets = await readdir('dist/assets');
-    expect(demoAssets.some((file) => /^vips-es6-.+\.js$/.test(file))).toBe(true);
+    expect(paths.some((requestPath) => /vips-es6-[^/]+\.js$/.test(requestPath))).toBe(false);
   } finally {
     await closeServer(server);
   }
