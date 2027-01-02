@@ -79,9 +79,12 @@ describe('npm package publication metadata', () => {
     const notices = readFileSync(new URL('../THIRD_PARTY_NOTICES.md', import.meta.url), 'utf8');
 
     expect(notices).toContain('| glib | 2.91.0 | GNOME project and contributors | LGPL-2.1-or-later upstream grant');
-    expect(notices).toContain('| libvips | 8.19.0 | John Cupitt and libvips contributors | LGPL-2.0-or-later upstream grant');
+    expect(notices).toContain(
+      '| libvips | 8.19.0 | John Cupitt and libvips contributors | upstream evidence mixed: README LGPL-2.1-or-later; representative headers LGPL-2.0-or-later'
+    );
     expect(notices).toContain('| libexif | 0.6.26 | libexif project and contributors | LGPL-2.0-or-later upstream grant');
     expect(notices).toContain('the "any later version" clause of LGPLv2 or LGPLv2.1');
+    expect(notices).toContain('libvips 8.19.0 has explicit mixed evidence');
     expect(notices).toContain('licenses/libvips-LGPL-2.1.txt');
     expect(notices).toContain('licenses/libexif-LGPL-2.1.txt');
     expect(readFileSync(new URL('../licenses/libvips-LGPL-2.1.txt', import.meta.url), 'utf8')).toContain('Version 2.1');

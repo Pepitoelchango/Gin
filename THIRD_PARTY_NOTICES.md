@@ -18,7 +18,7 @@ Gin does not copy or adapt Sharp code. Sharp is used only as a development depen
 | Component | Version | Authors / attribution | License | Source | Use in Gin |
 |---|---:|---|---|---|---|
 | wasm-vips | 0.0.20 | Kleis Auke Wolthuizen | MIT | https://github.com/kleisauke/wasm-vips | Build system and browser glue for the WASM engine |
-| libvips | 8.19.0 | John Cupitt and libvips contributors | LGPL-2.0-or-later upstream grant; the LGPLv3 option is exercised here | https://github.com/libvips/libvips | In `vips.wasm` |
+| libvips | 8.19.0 | John Cupitt and libvips contributors | upstream evidence mixed: README LGPL-2.1-or-later; representative headers LGPL-2.0-or-later; the LGPLv3 option is exercised here | https://github.com/libvips/libvips | In `vips.wasm` |
 | Emscripten | 7.0.1 | Emscripten authors | MIT / NCSA; wasm-vips declares MIT | https://github.com/emscripten-core/emscripten | WASM build/runtime |
 | expat | 2.11.0 | Thai Open Source Software Center Ltd, Clark Cooper and Expat maintainers | MIT | https://github.com/libexpat/libexpat | In `vips.wasm` |
 | glib | 2.91.0 | GNOME project and contributors | LGPL-2.1-or-later upstream grant; the LGPLv3 option is exercised here | https://gitlab.gnome.org/GNOME/glib | In `vips.wasm` |
@@ -64,7 +64,7 @@ The complete texts read or copied from the indicated versions/sources are in `li
 | lcms MIT | `licenses/lcms-MIT.txt` |
 | mozjpeg zlib/IJG/BSD | `licenses/mozjpeg-licenses.md` |
 | libpng | `licenses/libpng-license.txt` |
-| libvips LGPLv2.1 license text from upstream `LICENSE`; the source grant is LGPL-2.0-or-later | `licenses/libvips-LGPL-2.1.txt` |
+| libvips LGPLv2.1 license text from upstream `LICENSE`; project-level/file-header grant evidence differs as described below | `licenses/libvips-LGPL-2.1.txt` |
 | libwebp BSD 3-Clause | `licenses/libwebp-BSD-3-Clause.txt` |
 | zlib-ng zlib | `licenses/zlib-ng-zlib.txt` |
 
@@ -100,7 +100,7 @@ The trimmed engine omits these components. Their license texts are retained cons
 
 ## LGPL, corresponding source and replaceable WASM file
 
-The upstream grants are not identical: glib 2.91.0 uses LGPL-2.1-or-later, while license headers in representative libvips 8.19.0 and libexif 0.6.26 source files use LGPL-2.0-or-later (for example `libvips/iofuncs/image.c`, `libvips/include/vips/image.h` and `libexif/exif-data.c`). For the combination distributed in `vips.wasm`, the LGPLv3 option is exercised through the "any later version" clause of LGPLv2 or LGPLv2.1, exactly as described by the upstream wasm-vips notice. This is why this repository includes both `licenses/LGPL-3.0.txt` and `licenses/GPL-3.0.txt`. The LGPLv2.1 texts are also retained because glib uses that license version directly and because upstream libvips `LICENSE` and libexif `COPYING` contain the LGPLv2.1 text; their filenames identify the license-text version, not a claim that the libvips or libexif upstream grant is LGPL-2.1-or-later rather than LGPL-2.0-or-later.
+The upstream grants are not identical: glib 2.91.0 uses LGPL-2.1-or-later, and license headers in representative libexif 0.6.26 source files use LGPL-2.0-or-later (for example `libexif/exif-data.c`). libvips 8.19.0 has explicit mixed evidence: its upstream `README.md` identifies LGPL-2.1-or-later, while license headers in representative source files such as `libvips/arithmetic/avg.c`, `libvips/iofuncs/image.c` and `libvips/include/vips/image.h` use LGPL version 2 or any later version. For the combination distributed in `vips.wasm`, the LGPLv3 option is exercised through the "any later version" clause of LGPLv2 or LGPLv2.1, exactly as described by the upstream wasm-vips notice; either formulation of the libvips evidence supports that clause. This is why this repository includes both `licenses/LGPL-3.0.txt` and `licenses/GPL-3.0.txt`. The LGPLv2.1 texts are also retained because glib uses that license version directly and because upstream libvips `LICENSE` and libexif `COPYING` contain the LGPLv2.1 text; their filenames identify the license-text version and do not resolve the project-level/file-header divergence by assertion.
 
 Gin uses a custom trimmed build configuration that omits codecs/helpers outside Gin's supported JPEG/PNG/WebP scope. Gin does not author additional library source modifications. The upstream wasm-vips build does apply upstream patches to Emscripten, glib, libvips and libjpeg-turbo/mozjpeg; Gin vendors those exact patch inputs rather than hiding or reauthoring them. The executable `vips.wasm` remains separate from Gin's JavaScript, and Vite emits it as an individual hashed asset in each output: `dist/assets/vips-<hash>.wasm` for the demo and `dist/lib/assets/vips-<hash>.wasm` for the packaged browser library. This keeps the boundary between Gin's own code and the LGPL library visible. The matching generated browser glue is `engine/vips-es6.js`; do not mix it with a WASM file from another build.
 
