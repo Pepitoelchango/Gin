@@ -34,15 +34,15 @@ flowchart LR
 ```
 
 - The page never runs libvips on the main thread.
-- The worker statically imports the engine through the `gin-engine` Vite alias to `engine/vips-es6.js`. Vite packages the matching JavaScript glue into the production worker asset and emits `engine/vips.wasm` as a separate physical asset. In development Vite prebundles the glue because WebKit was observed to reject the unbundled glue inside a pthread module graph under COEP.
+- The worker statically imports the engine through the `gin-engine` Vite alias to `engine/vips-es6.js`. Vite packages the matching JavaScript glue into the production worker asset and emits `engine/vips.wasm` as a separate physical asset. In development Vite prebundles the engine and the worker's `gin-output-limit` helper because WebKit can reject non-prebundled static module imports in application workers under COEP.
 - The main thread compiles `vips.wasm` once with `WebAssembly.compileStreaming` when the server provides `application/wasm`, falling back to `WebAssembly.compile` otherwise. The resulting `WebAssembly.Module` is cloned to each pool worker, which instantiates it through Emscripten's `instantiateWasm` hook.
 - The worker pool is bounded by hardware concurrency and available device memory, with a maximum of four workers. Workers are recycled when their logical WASM heap reaches the device ceiling or they complete a bounded number of jobs; dirty idle workers are terminated after a device-dependent TTL, while at most one clean worker remains warm on desktop. Recycling is serialized. Desktop-class browsers overlap a warmed replacement with the final job where possible; Safari, Apple mobile devices and devices with at most 4 GB of reported memory terminate first, yield one macrotask and then create the replacement. This bounds the monotonic WASM heap cost. The current engine starts with a 256 MiB logical heap, so the heap trigger is growth beyond that initial size rather than the absolute value alone; libvips tracked-memory high water provides the device-specific signal (256 MiB desktop-class, 128 MiB constrained). Job-count limits are 60/30 and idle TTLs are 15/10 seconds.
-- wasm-vips uses WebAssembly pthreads. Gin passes `mainScriptUrlOrBlob: globalThis.location.href` so pthreads load the same worker bundle instead of depending on an absolute path or helper file. The bundle does not register Gin's handler when `globalThis.name === 'em-pthread'`; in that mode it acts only as an Emscripten pthread.
+- wasm-vips uses WebAssembly pthreads. Production passes `mainScriptUrlOrBlob: globalThis.location.href` so pthreads load the same self-contained worker bundle instead of depending on an absolute path or helper file. Development cannot use that URL inside nested workers because Vite leaves the application worker as a module graph whose static imports WebKit can reject under COEP; there Gin fetches the physical self-contained engine glue and passes it as a Blob. The glue/bundle does not register Gin's handler when `globalThis.name === 'em-pthread'`; in that mode it acts only as an Emscripten pthread.
 - The output bytes are an independently sized copy before they are transferred back to the main thread. The main thread therefore never retains a view of the worker's non-transferable shared heap, so terminating a recycled worker can actually release that heap. Timeouts and cancellation use the same termination path.
 - If an operation exceeds its timeout, its worker is terminated and recreated lazily on a later operation; the active promise rejects with `GIN_TIMEOUT`.
 - Each recreated worker uses a different `gin-instance` URL parameter. WebKit was observed to block reuse of the exact URL of a terminated worker under COEP; the unique URL avoids that failure without changing the served code.
 - If engine initialization fails, the rejected promise is discarded inside the worker. A new attempt loads wasm-vips again; the WASM failure test confirmed that the first error is clear and the second attempt processes correctly.
-- The unused `vips-es6-*.js` backup glue chunk emitted during bundling is removed after bundling in both the demo output (`dist/assets`) and package output (`dist/lib/assets`). Browser tests verify that it is not requested.
+- The unused `vips-es6-*.js` backup glue chunk emitted during bundling is removed after bundling in both the demo output (`dist/assets`) and package output (`dist/lib/assets`). Browser tests verify that it is not requested because production pthreads use the application worker bundle.
 
 ## Relative paths and subpath hosting
 
@@ -77,7 +77,7 @@ dist/lib/vips/THIRD-PARTY-NOTICES.wasm-vips.md
 
 `@img/colour` is a build-time dependency of the source package but not an external runtime dependency of the artifact: Vite bundles its colour parser into `gin.js`, so consumers do not need a matching `node_modules` installation or ESM/CJS interop for it. The package E2E test checks that the generated entrypoint has no external JavaScript imports besides its emitted assets.
 
-The package is ESM-only and browser-only. `package.json` points `main`, `module`, `types` and the root `exports` entry at the generated files, exposes `./package.json`, restricts packed files to `dist/lib`, `licenses` and `THIRD_PARTY_NOTICES.md` besides automatically included root files, marks `sideEffects: false` and keeps `private: true`. Keeping it private is intentional: publishing and the final public npm name/scope remain owner decisions. `npm run lint:package` runs `publint` plus `attw --pack . --profile esm-only` against the built artifact; both are development-only package lint dependencies.
+The package is ESM-only and browser-only. `package.json` is prepared as `@pepitoelchango/gin` version `0.1.0`, points `main`, `module`, `types` and the root `exports` entry at the generated files, exposes `./package.json`, restricts packed files to `dist/lib`, `docs/INTEGRATION.md`, `licenses`, `THIRD_PARTY_NOTICES.md` and the engine source/build correspondence inputs besides automatically included root files, marks `sideEffects: false` and declares public scoped access in `publishConfig`. Publication is still pending owner action; the manual bootstrap, staged-publishing trust relationship and release workflow are documented in `docs/RELEASING.md`. `prepack` runs the build so npm packing or a later owner-approved staged release uses fresh artifacts. `npm run lint:package` runs `publint` plus `attw --pack . --profile esm-only` against the built artifact; both are development-only package lint dependencies.
 
 ## Browser isolation requirement
 
@@ -124,6 +124,7 @@ const result = await processImage(input, {
   format: 'jpeg',
   quality: 82,
   limitInputPixels: 40_000_000,
+  limitOutputPixels: 40_000_000,
   timeoutMs: 10_000,
   signal: abortController.signal,
   onProgress: ({ stage }) => updateUi(stage)
@@ -151,9 +152,13 @@ const advanced = await gin(input)
 - `toBuffer()` and `toBlob()`: execute the chain and return bytes plus resulting logical frame width and height.
 - `signal` cancels queued or active work. Aborting active work terminates its worker and the pool recreates capacity lazily.
 - `onProgress` receives discrete stages: `queued`, `decoding`, `processing` and `encoding`. `processBatch(inputs, options)` starts at most the worker-pool width at a time, so input bytes are materialized lazily instead of copying a whole large batch up front. It reports completed items as `{ completed, total, index }`; the library does not invent a percentage inside a stage.
-- Implemented defaults: `animated: true`, `limitInputPixels: 40_000_000`, `timeoutMs: 10_000`, JPEG format, `fit: 'inside'` and `withoutEnlargement: false`.
+- Implemented defaults: `animated: true`, `limitInputPixels: 40_000_000`, `limitOutputPixels: 40_000_000`, `timeoutMs: 10_000`, JPEG format, `fit: 'inside'` and `withoutEnlargement: false`.
 - `animated` applies when animated WebP input is exported as WebP. The default preserves every frame; `animated: false` explicitly processes only the first frame.
 - `limitInputPixels: false` explicitly disables the input pixel limit. `maxPixels` remains as a compatibility alias.
+- `limitOutputPixels` bounds output raster pixels before resize/embed work is realized and again before encoding. Animated WebP preserved as WebP counts all output frames; first-frame output counts one frame. The pre-crop resize raster of `cover` is included because libvips must realize it before cropping. `limitOutputPixels: false` explicitly disables this separate output limit.
+- `timeoutMs` is a total operation deadline covering input materialization, initial engine download/compilation, queue waiting and active execution. Startup/queued expiry rejects without terminating a healthy worker; active expiry terminates the worker.
+- Selecting `jpeg()`, `png()` or `webp()` resets options belonging to any previously selected format. The worker also applies only encoder fields belonging to the final format as a defensive boundary.
+- `processBatch()` stops launching new inputs after the first failure, signals cancellation to in-flight work and waits for every lane to stop before rejecting with the first failure; progress already reported for completed inputs is preserved.
 - `quality` is an integer from 1 to 100 for JPEG and WebP; PNG does not receive quality in this version. If quality is omitted, the libvips exporter default is used. JPEG `optimizeCoding` defaults to `true`; PNG `compression` accepts 0-9 and `filter` maps to the libpng filter bitmask; WebP `effort` accepts 0-6.
 
 ## Geometric resize fits, position and background
@@ -223,8 +228,9 @@ Public errors use `GinError` with a stable `code`:
 - `GIN_INPUT_TYPE`: unsupported input or invalid parameters.
 - `GIN_FORMAT`: unsupported or unrecognized format.
 - `GIN_DECODE`: damaged or undecodable image.
-- `GIN_PIXEL_LIMIT`: input exceeds the pixel limit.
-- `GIN_TIMEOUT`: maximum time exhausted; the worker was terminated.
+- `GIN_PIXEL_LIMIT`: input exceeds the input pixel limit.
+- `GIN_OUTPUT_PIXEL_LIMIT`: the output raster exceeds the output pixel limit.
+- `GIN_TIMEOUT`: maximum total operation time exhausted; an active worker was terminated when necessary.
 - `GIN_CANCELLED`: the operation was canceled through its `AbortSignal`; an active worker was terminated when necessary.
 - `GIN_ENGINE`: internal engine or worker failure.
 
@@ -238,7 +244,7 @@ Validation and normal processing propagate pipeline errors with the same stable 
 4. Load with `vips.Image.newFromBuffer` using `fail_on: 2` for inspection. In animated WebP-to-WebP mode, reload with `n: -1` so all frames form the engine's vertical strip; otherwise continue with the first-frame image.
 5. Read logical frame width, logical frame height and page count before materializing the image.
 6. Reject if the effective pixel count exceeds `limitInputPixels`, unless explicitly unlimited. The effective count is `width * frameHeight * pages` only for animated processing or validation; first-frame modes count one frame.
-7. For strong reductions, calculate initial horizontal/vertical shrink factors from logical frame dimensions in the pre-resize coordinate system and reload JPEG with integer `shrink` or WebP with fractional `scale` using only their common reduction. Animated WebP preload also passes `n: -1`. JPEG exact integer reductions use the next smaller shrink factor, matching sharp's libjpeg rounding workaround. PNG has no equivalent fast path in this implementation. This shortcut is not used when an explicit rotation was chained before `resize()`.
+7. Before resize is realized, estimate the largest output raster from the exact post-preload dimensions and shrink factors, including every preserved animation frame and the pre-crop cover raster; reject with `GIN_OUTPUT_PIXEL_LIMIT` if it exceeds `limitOutputPixels`. A final authoritative dimension check runs before encoding. For strong reductions, calculate initial horizontal/vertical shrink factors from logical frame dimensions in the pre-resize coordinate system and reload JPEG with integer `shrink` or WebP with fractional `scale` using only their common reduction. Animated WebP preload also passes `n: -1`. JPEG exact integer reductions use the next smaller shrink factor, matching sharp's libjpeg rounding workaround. PNG has no equivalent fast path in this implementation. This shortcut is not used when an explicit rotation was chained before `resize()`.
 8. Apply ICC conversion to sRGB for JPEG only when needed. sRGB inputs without a profile, or with a functionally equivalent sRGB profile, skip the transform.
 9. If an explicit rotation was chained before `resize()`, apply pending automatic EXIF orientation first and then the explicit `rot90`/`rot180`/`rot270` operation. This preserves chain order before resizing.
 10. Recalculate horizontal/vertical shrink factors from the dimensions at this exact point. Target axes are swapped only when a 90/270-degree automatic EXIF orientation is still pending for the post-resize rotation path; a post-resize explicit rotation never affects this calculation.
@@ -263,11 +269,11 @@ The implementation now uses independent horizontal/vertical scales where sharp r
 
 ## Distribution and license decisions
 
-- Gin is not published on npm. The build prepares a private package artifact, but publication and the final npm name/scope require separate owner permission.
+- Gin is not published on npm yet. The build prepares the scoped `@pepitoelchango/gin` package artifact, while the initial owner bootstrap and staged-release approval remain manual owner actions documented in `docs/RELEASING.md`.
 - Gin's own code uses Apache-2.0 with the generic holder `Gin contributors`, without personal data.
 - `THIRD_PARTY_NOTICES.md` identifies name, version, authors/attribution, license, source and use of wasm-vips, libvips, sharp, `@img/colour`, package lint tools and the libraries bundled in the trimmed engine.
-- `licenses/` preserves legal texts without modification. `npm run build` copies `LICENSE`, `THIRD_PARTY_NOTICES.md` and that directory to the demo `dist`; the Vite plugin generates an HTML index so the demo's "Licenses" link also works under a subpath. The npm package artifact includes those notices at the package root through `files`, while the library output keeps the wasm-vips-generated notices under `dist/lib/vips/`.
-- The engine is a custom trimmed wasm-vips/libvips build kept in `engine/`; `scripts/build-engine.sh` documents and reproduces its exact upstream commit plus local build-configuration patch. The WASM remains a separate replaceable asset in both the demo output (`dist/assets`) and package output (`dist/lib/assets`).
+- `licenses/` preserves legal texts without modification. `npm run build` copies `LICENSE`, `THIRD_PARTY_NOTICES.md` and that directory to the demo `dist`; the Vite plugin generates an HTML index so the demo's "Licenses" link also works under a subpath. The npm package artifact includes those notices at the package root through `files`, plus `docs/INTEGRATION.md`, `engine/README.md`, `engine/versions.json`, `engine/vips-es6.js`, `engine/wasm-vips-trim.patch`, `engine/patches/` and `scripts/build-engine.sh` as source/build correspondence inputs, while the library output keeps the wasm-vips-generated notices under `dist/lib/vips/`.
+- The engine is a custom trimmed wasm-vips/libvips build kept in `engine/`; `scripts/build-engine.sh` documents and reproduces its exact upstream commit plus local build-configuration/input-pinning patch and vendored upstream patch inputs. The WASM remains a separate replaceable asset in both the demo output (`dist/assets`) and package output (`dist/lib/assets`).
 - No Sharp code was copied; sharp remains limited to development, fixtures and comparisons.
 - Temporary work state does not belong in the repository: it stays outside Git, for example in `.local/` or a local log.
 

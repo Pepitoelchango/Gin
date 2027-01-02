@@ -19,7 +19,8 @@ export default defineConfig({
   base: './',
   resolve: {
     alias: {
-      'gin-engine': fileURLToPath(new URL('./engine/vips-es6.js', import.meta.url))
+      'gin-engine': fileURLToPath(new URL('./engine/vips-es6.js', import.meta.url)),
+      'gin-output-limit': fileURLToPath(new URL('./src/output-limit.ts', import.meta.url))
     }
   },
   worker: {

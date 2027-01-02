@@ -73,12 +73,13 @@ export default defineConfig({
   },
   resolve: {
     alias: {
-      'gin-engine': fileURLToPath(new URL('./engine/vips-es6.js', import.meta.url))
+      'gin-engine': fileURLToPath(new URL('./engine/vips-es6.js', import.meta.url)),
+      'gin-output-limit': fileURLToPath(new URL('./src/output-limit.ts', import.meta.url))
     }
   },
   optimizeDeps: {
-    // WebKit blocks the unbundled glue in a development pthread module graph under COEP.
-    include: ['gin-engine']
+    // Keep worker module imports prebundled in development for WebKit's COEP module-worker behavior.
+    include: ['gin-engine', 'gin-output-limit']
   },
   worker: {
     format: 'es'

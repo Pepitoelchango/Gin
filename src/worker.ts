@@ -1,4 +1,5 @@
 import Vips from 'gin-engine';
+import { estimateResizeRasterPixels, resolveShrink, roundTiesToEven } from 'gin-output-limit';
 import type {
   MetadataResult,
   OutputFormat,
@@ -60,7 +61,7 @@ interface VipsEngine {
 
 interface VipsConfig {
   dynamicLibraries: string[];
-  mainScriptUrlOrBlob: string;
+  mainScriptUrlOrBlob: string | Blob;
   instantiateWasm?: (imports: WebAssembly.Imports, receive: (instance: WebAssembly.Instance, module: WebAssembly.Module) => void) => void;
 }
 
@@ -79,6 +80,10 @@ interface InspectedImage {
 const scope = globalThis as unknown as WorkerScope;
 let enginePromise: Promise<VipsEngine> | null = null;
 let engineMemory: WebAssembly.Memory | null = null;
+// Development pthreads need only the self-contained engine glue. Loading Gin's whole worker
+// there would pull Vite's module graph into nested workers, which WebKit rejects under COEP.
+// Production keeps using the self-contained application worker bundle for pthreads.
+const developmentEngineGlueUrl = import.meta.env.DEV ? new URL(/* @vite-ignore */ '../engine/vips-es6.js', import.meta.url) : null;
 
 function findImportedMemory(value: unknown, seen = new Set<object>()): WebAssembly.Memory | null {
   if (value instanceof WebAssembly.Memory) {
@@ -106,6 +111,13 @@ async function loadEngine(wasmModule: WebAssembly.Module | null): Promise<VipsEn
           dynamicLibraries: [],
           mainScriptUrlOrBlob: globalThis.location.href
         };
+        if (developmentEngineGlueUrl !== null) {
+          const glueResponse = await fetch(developmentEngineGlueUrl);
+          if (!glueResponse.ok) {
+            throw new Error(`The engine glue could not be loaded (${glueResponse.status}).`);
+          }
+          config.mainScriptUrlOrBlob = await glueResponse.blob();
+        }
         if (wasmModule !== null) {
           config.instantiateWasm = (imports, receive) => {
             engineMemory = findImportedMemory(imports);
@@ -477,50 +489,6 @@ function validateResponse(request: WorkerRequest, engine: VipsEngine): WorkerRes
 
 type ResizeOperation = NonNullable<NonNullable<WorkerRequest['pipeline']>['resize']>;
 
-function resolveShrink(
-  width: number,
-  height: number,
-  resize: ResizeOperation,
-  targetWidth: number,
-  targetHeight: number
-): [number, number] {
-  let hshrink = 1;
-  let vshrink = 1;
-  if (targetWidth > 0 && targetHeight > 0) {
-    hshrink = width / targetWidth;
-    vshrink = height / targetHeight;
-    if (resize.fit === 'cover' || resize.fit === 'outside') {
-      if (hshrink < vshrink) {
-        vshrink = hshrink;
-      } else {
-        hshrink = vshrink;
-      }
-    } else if (resize.fit === 'contain' || resize.fit === 'inside') {
-      if (hshrink > vshrink) {
-        vshrink = hshrink;
-      } else {
-        hshrink = vshrink;
-      }
-    }
-  } else if (targetWidth > 0) {
-    hshrink = width / targetWidth;
-    if (resize.fit !== 'fill') {
-      vshrink = hshrink;
-    }
-  } else if (targetHeight > 0) {
-    vshrink = height / targetHeight;
-    if (resize.fit !== 'fill') {
-      hshrink = vshrink;
-    }
-  }
-
-  if (resize.withoutEnlargement) {
-    hshrink = Math.max(1, hshrink);
-    vshrink = Math.max(1, vshrink);
-  }
-  return [Math.min(hshrink, width), Math.min(vshrink, height)];
-}
-
 function resizeShrink(
   image: VipsImage,
   resize: ResizeOperation,
@@ -638,18 +606,6 @@ function pageHeightOf(image: VipsImage): number {
 
 function pageCountOf(image: VipsImage): number {
   return metadataInt(image, 'n-pages') ?? 1;
-}
-
-function roundTiesToEven(value: number): number {
-  const lower = Math.floor(value);
-  const fraction = value - lower;
-  if (fraction < 0.5) {
-    return lower;
-  }
-  if (fraction > 0.5) {
-    return lower + 1;
-  }
-  return lower % 2 === 0 ? lower : lower + 1;
 }
 
 function splitMultipageFrames(image: VipsImage, pageHeight: number, nPages: number, images: VipsImage[]): VipsImage[] {
@@ -1055,26 +1011,42 @@ function prepareAnimatedExport(state: ProcessingState, images: VipsImage[]): voi
 
 function encoderOptions(pipeline: ImagePipeline): Record<string, number | boolean> {
   const options: Record<string, number | boolean> = {};
-  if (pipeline.quality !== undefined && pipeline.format !== 'png') {
-    options.Q = pipeline.quality;
-  }
   if (pipeline.format === 'jpeg') {
+    if (pipeline.quality !== undefined) {
+      options.Q = pipeline.quality;
+    }
     options.optimize_coding = pipeline.jpegOptimizeCoding ?? true;
     options.keep = 0;
+  } else if (pipeline.format === 'png') {
+    // Strip privacy metadata while preserving the ICC profile needed for correct color.
+    options.keep = 8;
+    if (pipeline.pngCompression !== undefined) {
+      options.compression = pipeline.pngCompression;
+    }
+    if (pipeline.pngFilter !== undefined) {
+      options.filter = pipeline.pngFilter;
+    }
   } else {
     // Strip privacy metadata while preserving the ICC profile needed for correct color.
     options.keep = 8;
-  }
-  if (pipeline.pngCompression !== undefined) {
-    options.compression = pipeline.pngCompression;
-  }
-  if (pipeline.pngFilter !== undefined) {
-    options.filter = pipeline.pngFilter;
-  }
-  if (pipeline.webpEffort !== undefined) {
-    options.effort = pipeline.webpEffort;
+    if (pipeline.quality !== undefined) {
+      options.Q = pipeline.quality;
+    }
+    if (pipeline.webpEffort !== undefined) {
+      options.effort = pipeline.webpEffort;
+    }
   }
   return options;
+}
+
+function outputPixelLimitFailure(id: number, pixels: number, limit: number, frames: number): WorkerFailure {
+  const frameDetail = frames > 1 ? ` across ${frames} frame(s)` : '';
+  return {
+    id,
+    ok: false,
+    code: 'GIN_OUTPUT_PIXEL_LIMIT',
+    message: `The output pipeline requires ${pixels} pixels${frameDetail} and exceeds the output limit of ${limit}.`
+  };
 }
 
 function processImage(request: WorkerRequest, engine: VipsEngine): WorkerResponse {
@@ -1098,8 +1070,8 @@ function processImage(request: WorkerRequest, engine: VipsEngine): WorkerRespons
     const pipeline = request.pipeline;
     const animatedMultipage =
       inspected.metadata.format === 'webp' && inspected.metadata.pages > 1 && pipeline.format === 'webp' && request.animated !== false;
+    const orientation = pipeline.autorotate && inspected.image.getTypeof('orientation') !== 0 ? inspected.image.getInt('orientation') : 1;
     const state = initialProcessingState(request, engine, inspected, images, animatedMultipage);
-    const orientation = pipeline.autorotate && state.image.getTypeof('orientation') !== 0 ? state.image.getInt('orientation') : 1;
 
     const preloaded = preloadForResize(request, engine, state.image, orientation, animatedMultipage);
     applyResizePreload(state, preloaded, animatedMultipage, images);
@@ -1120,6 +1092,14 @@ function processImage(request: WorkerRequest, engine: VipsEngine): WorkerRespons
     }
 
     if (pipeline.resize !== undefined) {
+      if (request.limitOutputPixels !== null) {
+        const frames = animatedMultipage ? state.nPages : 1;
+        const [hshrink, vshrink] = resizeShrink(state.image, pipeline.resize, orientation, rotateBeforeResize, state.pageHeight);
+        const estimatedPixels = estimateResizeRasterPixels(state.image.width, state.pageHeight, pipeline.resize, hshrink, vshrink, frames);
+        if (estimatedPixels > request.limitOutputPixels) {
+          return outputPixelLimitFailure(request.id, estimatedPixels, request.limitOutputPixels, frames);
+        }
+      }
       applyResizeTransform(state, pipeline.resize, orientation, rotateBeforeResize, animatedMultipage, images);
     }
 
@@ -1146,6 +1126,14 @@ function processImage(request: WorkerRequest, engine: VipsEngine): WorkerRespons
 
     if (animatedMultipage) {
       prepareAnimatedExport(state, images);
+    }
+
+    if (request.limitOutputPixels !== null) {
+      const frames = animatedMultipage ? state.nPages : 1;
+      const actualPixels = animatedMultipage ? state.image.width * state.pageHeight * state.nPages : state.image.width * state.image.height;
+      if (actualPixels > request.limitOutputPixels) {
+        return outputPixelLimitFailure(request.id, actualPixels, request.limitOutputPixels, frames);
+      }
     }
 
     reportWorkerProgress(request.id, 'encoding');

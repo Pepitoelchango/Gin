@@ -1399,21 +1399,26 @@ test('timeout terminates the worker, the next operation recovers and the page re
       };
 
       await gin(smallInput).resize({ width: 100 }).jpeg().toBuffer();
+      const progressStages: string[] = [];
       const timeout = await capture(
-        gin(new Uint8Array(large), { timeoutMs: 1 })
+        gin(new Uint8Array(large), {
+          timeoutMs: 100,
+          onProgress: ({ stage }: { stage: string }) => progressStages.push(stage)
+        })
           .rotate()
-          .resize({ width: 1600, height: 1600, fit: 'inside', withoutEnlargement: true })
+          .resize({ width: 5000, height: 5000, fit: 'inside', withoutEnlargement: false })
           .jpeg({ quality: 82 })
           .toBuffer()
       );
       const recovery = await gin(smallInput).resize({ width: 100 }).jpeg().toBuffer();
-      return { timeout, recoveryWidth: recovery.width, recoveryHeight: recovery.height };
+      return { timeout, progressStages, recoveryWidth: recovery.width, recoveryHeight: recovery.height };
     },
     { largeBytes, smallBytes }
   );
 
   expect(timeoutOutcome.timeout.code).toBe('GIN_TIMEOUT');
   expect(timeoutOutcome.timeout.message).toContain('worker was terminated');
+  expect(timeoutOutcome.progressStages).toContain('decoding');
   expect(timeoutOutcome.recoveryWidth).toBe(100);
   expect(timeoutOutcome.recoveryHeight).toBe(67);
 

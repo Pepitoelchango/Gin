@@ -1,7 +1,9 @@
 import type { GinErrorCode } from './errors.js';
 
+/** Image formats supported for input and output. */
 export type OutputFormat = 'jpeg' | 'png' | 'webp';
 
+/** Explicit clockwise right-angle rotation. */
 export type RotationAngle = 90 | 180 | 270;
 
 export interface ResizeRequest {
@@ -33,15 +35,22 @@ export interface WorkerRequest {
   bytes: Uint8Array;
   wasmModule: WebAssembly.Module | null;
   limitInputPixels: number | null;
+  limitOutputPixels: number | null;
   animated?: boolean;
   pipeline?: PipelineRequest;
 }
 
+/** Logical input metadata. Width and height describe one frame, not the internal vertical strip of an animation. */
 export interface MetadataResult {
+  /** Detected input format, based on image bytes rather than file name or MIME type. */
   format: OutputFormat;
+  /** Logical width of one frame in pixels. */
   width: number;
+  /** Logical height of one frame in pixels. */
   height: number;
+  /** Number of pages/frames in the image container. */
   pages: number;
+  /** Whether the container has more than one page/frame. */
   isAnimated: boolean;
 }
 
@@ -91,6 +100,7 @@ export interface WorkerFailure extends WorkerMemoryReport {
 
 export type WorkerResponse = WorkerSuccess | WorkerFailure;
 
+/** Public operation phases reported to `onProgress`. */
 export type ProgressStage = 'queued' | 'decoding' | 'processing' | 'encoding';
 
 export interface WorkerProgress {
