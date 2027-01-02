@@ -69,7 +69,11 @@ describe('manual staged publish workflow contract', () => {
     expect(stageStart).toBeGreaterThan(validateStart);
     const validateJob = publishWorkflow.slice(validateStart, stageStart);
     const stageJob = publishWorkflow.slice(stageStart);
+    const workflowDefaults = publishWorkflow.slice(0, publishWorkflow.indexOf('jobs:'));
 
+    expect(workflowDefaults).not.toContain('id-token: write');
+    expect(validateJob).toContain('permissions:');
+    expect(validateJob).toContain('contents: read');
     expect(validateJob).not.toContain('id-token: write');
     expect(validateJob).toContain('tarball_sha256');
     expect(validateJob).toContain('actions/upload-artifact@');
