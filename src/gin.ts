@@ -43,11 +43,11 @@ export interface GinOptions {
    * `false` keeps only the first frame. JPEG and PNG output always use the first frame.
    */
   animated?: boolean;
-  /** Legacy alias for `limitInputPixels`. Prefer `limitInputPixels` in new code. */
+  /** Legacy alias for `limitInputPixels`. Prefer `limitInputPixels` in new code; when both are present, `limitInputPixels` takes precedence. */
   maxPixels?: number;
   /**
    * Maximum input raster pixels. The default is 40,000,000. Animated WebP preserved as WebP counts all frames;
-   * first-frame output counts one frame, and `validate()` counts all frames. Set to `false` only for trusted input.
+   * `metadata()` and first-frame/static processing count one frame, and `validate()` counts all frames. Set to `false` only for trusted input.
    */
   limitInputPixels?: number | false;
   /**
@@ -59,7 +59,8 @@ export interface GinOptions {
   /**
    * Total per-operation deadline in milliseconds. The default is 10,000. It covers input materialization,
    * initial WASM download/compilation, queue waiting and active worker execution. Expiry before start or in queue
-   * rejects without terminating a healthy worker; expiry while active terminates that worker.
+   * rejects without terminating a healthy worker; expiry while active terminates that worker. Input reading or shared WASM compilation
+   * already in progress cannot be cancelled physically for one caller and may finish in the background after rejection.
    */
   timeoutMs?: number;
   /** Cancellation signal. Aborting rejects with `GIN_CANCELLED`; active work terminates its worker, while queued work is removed. */
@@ -177,7 +178,7 @@ export interface ProcessImageOptions {
   limitInputPixels?: number | false;
   /** Maximum output raster pixels, counting every preserved animation frame. The default is 40,000,000; set `false` only for trusted input. */
   limitOutputPixels?: number | false;
-  /** Total per-operation deadline in milliseconds, including input materialization, initial WASM compilation, queue waiting and execution. The default is 10,000. */
+  /** Total per-operation deadline in milliseconds, including input materialization, initial WASM compilation, queue waiting and execution. The default is 10,000. Input reading or shared compilation already in progress may finish in the background after timeout rejection. */
   timeoutMs?: number;
   /** Cancellation signal. Aborting rejects the operation with `GIN_CANCELLED`. */
   signal?: AbortSignal;

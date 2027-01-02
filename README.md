@@ -138,9 +138,9 @@ await gin(file, {
 }).resize({ width: 3000, height: 3000 }).jpeg().toBuffer();
 ```
 
-- `limitInputPixels` guards decoded input raster size. Animated WebP preserved as WebP counts all frames; first-frame output counts one frame, and `validate()` counts all frames.
+- `limitInputPixels` guards decoded input raster size. Animated WebP preserved as WebP counts all frames; `metadata()` and first-frame/static processing count one frame, and `validate()` counts all frames.
 - `limitOutputPixels` is checked before resize/embed work is realized and again before encoding. Animated output counts every preserved frame. Cover resize conservatively includes the pre-crop resize raster because libvips must realize it before cropping.
-- `maxPixels` remains as a legacy alias for `limitInputPixels`.
+- `maxPixels` remains as a legacy alias for `limitInputPixels`; when both are present, `limitInputPixels` takes precedence.
 - Set either limit to `false` only for trusted input and intentional resource use. Exceeding them rejects with `GIN_PIXEL_LIMIT` or `GIN_OUTPUT_PIXEL_LIMIT` before unbounded allocation where possible.
 
 ## Timeout, cancellation and progress
@@ -157,6 +157,8 @@ cancelButton.onclick = () => controller.abort();
 ```
 
 `timeoutMs` is a total per-operation deadline in milliseconds. It includes input materialization, initial engine download/compilation, queue waiting and active worker execution. The default is 10,000. Expiry before startup or while queued rejects without terminating a healthy worker; expiry while active terminates that worker so its memory and capacity can be recovered.
+
+If expiry happens while the browser is reading input bytes or compiling the shared WASM module, the operation rejects at the deadline but that underlying read/compile may finish in the background because it cannot be cancelled physically for one caller. This does not keep the rejected operation alive or produce a late success.
 
 Cancellation rejects with `GIN_CANCELLED`. Aborting active work terminates its worker; queued work is removed without terminating healthy workers. Single-image progress stages are `queued`, `decoding`, `processing` and `encoding`. User progress-callback exceptions are ignored so they cannot break image processing.
 
