@@ -74,6 +74,21 @@ describe('npm package publication metadata', () => {
     expect(buildScript).toContain('sha256sum --check SHA256SUMS');
     expect(buildScript).toContain('b980ce3aa30591307f477ace217f28346f7639633e5f6c4536db6b92ae9f301a');
   });
+
+  it('states the verified LGPL grants without overstating libvips or libexif', () => {
+    const notices = readFileSync(new URL('../THIRD_PARTY_NOTICES.md', import.meta.url), 'utf8');
+
+    expect(notices).toContain('| glib | 2.91.0 | GNOME project and contributors | LGPL-2.1-or-later upstream grant');
+    expect(notices).toContain('| libvips | 8.19.0 | John Cupitt and libvips contributors | LGPL-2.0-or-later upstream grant');
+    expect(notices).toContain('| libexif | 0.6.26 | libexif project and contributors | LGPL-2.0-or-later upstream grant');
+    expect(notices).toContain('the "any later version" clause of LGPLv2 or LGPLv2.1');
+    expect(notices).toContain('licenses/libvips-LGPL-2.1.txt');
+    expect(notices).toContain('licenses/libexif-LGPL-2.1.txt');
+    expect(readFileSync(new URL('../licenses/libvips-LGPL-2.1.txt', import.meta.url), 'utf8')).toContain('Version 2.1');
+    expect(readFileSync(new URL('../licenses/libexif-LGPL-2.1.txt', import.meta.url), 'utf8')).toContain('Version 2.1');
+    expect(notices).not.toContain('libvips-LGPL-2.1-or-later.txt');
+    expect(notices).not.toContain('libexif-LGPL-2.1-or-later.txt');
+  });
 });
 
 describe('manual staged publish workflow contract', () => {
